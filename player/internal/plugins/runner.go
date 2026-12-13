@@ -26,6 +26,7 @@ type Limits struct {
 	Concurrency     int
 	Timeout         time.Duration
 	SearchTimeout   time.Duration
+	AuthTimeout     time.Duration
 	DescribeTimeout time.Duration
 	KillGrace       time.Duration
 	MaxStderr       int
@@ -47,6 +48,9 @@ func NewRunner(limits Limits) *Runner {
 	}
 	if limits.SearchTimeout <= 0 {
 		limits.SearchTimeout = 30 * time.Second
+	}
+	if limits.AuthTimeout <= 0 {
+		limits.AuthTimeout = 30 * time.Second
 	}
 	if limits.DescribeTimeout <= 0 {
 		limits.DescribeTimeout = 10 * time.Second
@@ -76,9 +80,12 @@ type ImportJob struct {
 }
 
 // ImportResult holds library-relative paths that resolved inside the destination.
+// Tracks and albums are the optional catalog the plugin attached to those files.
 type ImportResult struct {
 	Paths    []string
 	Absolute []string
+	Tracks   []CatalogTrack
+	Albums   []CatalogAlbum
 }
 
 // Describe runs `<executable> describe` and validates the document.
@@ -299,9 +306,9 @@ func (r *Runner) wait(ctx context.Context, proc *running, secret string, readStd
 	}()
 
 	exit, cause = supervise(procCtx, proc.cmd, r.limits.KillGrace, session.reason)
+	wg.Wait()
 	_ = proc.stdout.Close()
 	_ = proc.stderr.Close()
-	wg.Wait()
 	return <-stderrC, exit, cause
 }
 
@@ -351,18 +358,21 @@ func signalFailure(pluginID, jobID string, cause error) *Failure {
 }
 
 func interpretRun(plugin Plugin, job ImportJob, library, dest string, collected *outcome, stderr string, exit int, cause error) (ImportResult, error) {
-	result, pluginMsg, proto, handler := collected.snapshot()
+	result, pluginMsg, proto, handler, why := collected.snapshot()
 	fail := func(code, message string, cause error) *Failure {
 		return &Failure{
 			Code: code, Message: message, PluginID: plugin.ID, JobID: job.ID,
 			ExitCode: exit, Stderr: stderr, cause: cause,
 		}
 	}
+	if why == "" {
+		why = "plugin protocol is invalid"
+	}
 	if handler {
 		return ImportResult{}, fail(CodeInternal, "progress handler failed", nil)
 	}
 	if errors.Is(cause, errProtocolStop) || (cause == nil && proto) {
-		return ImportResult{}, fail(CodeInternal, "plugin protocol is invalid", nil)
+		return ImportResult{}, fail(CodeInternal, why, nil)
 	}
 	if errors.Is(cause, context.DeadlineExceeded) {
 		return ImportResult{}, fail(CodeInternal, "plugin timed out", cause)
@@ -396,9 +406,20 @@ func interpretRun(plugin Plugin, job ImportJob, library, dest string, collected 
 			}
 			return ImportResult{}, tagged
 		}
+		if err := AcceptCatalogCovers(library, dest, catalogCovers(*result)); err != nil {
+			tagged := tag(err, plugin.ID, job.ID)
+			var pathErr *Failure
+			if errors.As(tagged, &pathErr) {
+				pathErr.Stderr = stderr
+				pathErr.ExitCode = exit
+			}
+			return ImportResult{}, tagged
+		}
 		imported := ImportResult{
 			Paths:    make([]string, len(resolved)),
 			Absolute: make([]string, len(resolved)),
+			Tracks:   result.Tracks,
+			Albums:   result.Albums,
 		}
 		for i, path := range resolved {
 			imported.Paths[i] = path.Relative
@@ -420,13 +441,21 @@ type outcome struct {
 	result   *Result
 	plugin   *ErrorMessage
 	proto    bool
+	why      string
 	handler  bool
 	terminal bool
 }
 
 func (o *outcome) setProto() {
+	o.setReason("plugin protocol is invalid")
+}
+
+func (o *outcome) setReason(why string) {
 	o.mu.Lock()
 	o.proto = true
+	if o.why == "" {
+		o.why = why
+	}
 	o.mu.Unlock()
 }
 
@@ -466,10 +495,10 @@ func (o *outcome) done() bool {
 	return o.terminal
 }
 
-func (o *outcome) snapshot() (result *Result, plugin *ErrorMessage, proto, handler bool) {
+func (o *outcome) snapshot() (result *Result, plugin *ErrorMessage, proto, handler bool, why string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.result, o.plugin, o.proto, o.handler
+	return o.result, o.plugin, o.proto, o.handler, o.why
 }
 
 type stopSession struct {
@@ -509,32 +538,32 @@ func readRunStdout(r io.Reader, job ImportJob, parent context.Context, out *outc
 				return
 			}
 			if parent.Err() == nil {
-				out.setProto()
+				out.setReason("plugin output ended early")
 				abort(errProtocolStop)
 			}
 			return
 		}
 		if len(bytes.TrimSpace(line)) == 0 {
-			out.setProto()
+			out.setReason("plugin wrote an empty line")
 			abort(errProtocolStop)
 			return
 		}
 		payload, err := decodeObject(line)
 		if err != nil {
-			out.setProto()
+			out.setReason("plugin wrote invalid json")
 			abort(errProtocolStop)
 			return
 		}
 		switch payload["type"] {
 		case "progress":
 			if out.done() {
-				out.setProto()
+				out.setReason("plugin wrote after the result")
 				abort(errProtocolStop)
 				return
 			}
 			progress, err := ParseProgress(payload)
 			if err != nil || progress.ID != job.ID {
-				out.setProto()
+				out.setReason("plugin progress does not match the request")
 				abort(errProtocolStop)
 				return
 			}
@@ -545,12 +574,23 @@ func readRunStdout(r io.Reader, job ImportJob, parent context.Context, out *outc
 			}
 		case "result":
 			result, err := ParseResult(payload)
-			if err != nil || result.ID != job.ID || pathsLeak(result.Paths, job.URL) {
-				out.setProto()
+			if err != nil {
+				out.setReason(err.Error())
+				abort(errProtocolStop)
+				return
+			}
+			if result.ID != job.ID {
+				out.setReason("plugin result id does not match")
+				abort(errProtocolStop)
+				return
+			}
+			if catalogLeaks(result, job.URL) {
+				out.setReason("plugin result leaked the import url")
 				abort(errProtocolStop)
 				return
 			}
 			if !out.setResult(result) {
+				out.setReason("plugin wrote two results")
 				abort(errProtocolStop)
 				return
 			}
@@ -755,6 +795,39 @@ func (o *searchOutcome) terminalLocked() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.terminal
+}
+
+func catalogLeaks(result Result, secret string) bool {
+	paths := append([]string{}, result.Paths...)
+	for _, track := range result.Tracks {
+		paths = append(paths, track.Path, track.Cover)
+	}
+	for _, album := range result.Albums {
+		paths = append(paths, album.Cover)
+	}
+	return pathsLeak(paths, secret)
+}
+
+func catalogCovers(result Result) []string {
+	seen := map[string]struct{}{}
+	var covers []string
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, ok := seen[path]; ok {
+			return
+		}
+		seen[path] = struct{}{}
+		covers = append(covers, path)
+	}
+	for _, track := range result.Tracks {
+		add(track.Cover)
+	}
+	for _, album := range result.Albums {
+		add(album.Cover)
+	}
+	return covers
 }
 
 func pathsLeak(paths []string, secret string) bool {

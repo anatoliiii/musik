@@ -60,6 +60,13 @@ let playlist = [];
 let currentQueue = [];
 let queueKind = "queue"; // "queue" (radio) or "playlist" (fixed list)
 let fixedMode = false;
+// Mix and saved-playlist order for "play the next list". Not used by radio.
+let mixShelf = [];
+let listChain = null;
+let listLoop = localStorage.getItem("musik-list-loop") === "1";
+let trackLoop = localStorage.getItem("musik-track-loop") === "1";
+let trackLoopReported = false;
+let suppressRowClick = false;
 let radioAnchor = null;
 let lastProgressAt = 0;
 let listenedAccum = 0;
@@ -1111,17 +1118,19 @@ function applyPlayPayload(data, { autoplay = true } = {}) {
     const MODE_LABELS = { radio: "Играет радио", fixed: "Играет подборка" };
     $("mode-label").textContent = data.name || MODE_LABELS[data.mode] || data.mode || "";
   }
-  if (Array.isArray(data.tracks)) {
+  if (Array.isArray(data.tracks) && data.tracks.length > 0) {
     playlist = data.tracks;
     renderPlaylist(playlist, data.index);
     $("queue").hidden = true;
     $("playlist").hidden = false;
   } else if (data.queue) {
+    listChain = null;
     playlist = [];
     renderQueue(data.queue);
     $("playlist").hidden = true;
     $("queue").hidden = false;
   }
+  syncListChrome();
   if (data.current) {
     if (autoplay) renderNow(data.current);
     // Restoring: load the track paused and do not announce a new listen.
@@ -1173,6 +1182,7 @@ function renderNow(track, { autoplay = true, startAt = 0, listened = 0, announce
     audio.dataset.gen = String(gen);
     // Only a track meant to play moves on by itself when it fails (see "error").
     audio.dataset.autoplay = autoplay ? "1" : "";
+    audio.dataset.cueAt = String(Date.now());
     audio.src = url;
     const at = Math.max(0, Number(startAt) || 0);
     if (at > 0) {
@@ -1203,6 +1213,7 @@ function renderNow(track, { autoplay = true, startAt = 0, listened = 0, announce
     if (announce) postEvent("track_start", { track_id: track.id }).catch(() => {});
     loadLyrics(track.id);
     loadPassport(track.id);
+    noteMapListen(track);
   } else {
     setFavoriteUI(favoriteIds.has(track.id));
     setEntityFavChips();
@@ -1443,6 +1454,7 @@ function renderQueue(queue) {
   currentQueue = list;
   queueKind = "queue";
   updateQueueOpenButton();
+  syncListChrome();
   $("playlist-label").textContent = "Дальше в радио";
   const next = list[0];
   setNextSource(next);
@@ -1466,27 +1478,238 @@ function renderPlaylist(tracks, currentIndex) {
   const ol = $("playlist");
   ol.innerHTML = "";
   const list = tracks || [];
+  playlist = list;
   currentQueue = list;
   queueKind = "playlist";
   updateQueueOpenButton();
+  syncListChrome();
   $("playlist-label").textContent = "В этом списке";
   setNextSource(null);
-  setQueueHint("Нажми песню — сразу она");
+  setQueueHint(listHint());
   $("queue-count").textContent = list.length ? `${list.length}` : "";
   list.forEach((t, i) => {
     const id = t.id || t.track_id;
-    const li = document.createElement("li");
-    const btn = document.createElement("button");
-    const now = !!(t.current || i === currentIndex || (current && id === current.id));
-    btn.type = "button";
-    btn.className = "playlist-item";
-    if (id) btn.dataset.trackId = String(id);
-    if (now) btn.classList.add("current");
-    btn.innerHTML = queueRowHTML(t, i, { now });
-    bindTrackButton(btn, () => jumpTo(id, t.position ?? i).catch((e) => toast(e.message || String(e))));
-    li.appendChild(btn);
-    ol.appendChild(li);
+    const now = !!(t.current || i === currentIndex || (current && Number(id) === Number(current.id)));
+    appendLocalRow(ol, t, i, now);
   });
+}
+
+function localListActive() {
+  return fixedMode && queueKind === "playlist" && Array.isArray(playlist) && playlist.length > 0;
+}
+
+function listHint() {
+  const drag = "Тяни строку, чтобы переставить";
+  if (trackLoop) return "Трек по кругу. " + drag;
+  if (listLoop) return "Список по кругу. " + drag;
+  return drag;
+}
+
+function syncListChrome() {
+  const on = localListActive();
+  const loop = $("btn-list-loop");
+  const track = $("btn-track-loop");
+  const restart = $("btn-list-restart");
+  if (loop) {
+    loop.hidden = !on;
+    loop.classList.toggle("on", on && listLoop);
+    loop.setAttribute("aria-pressed", String(on && listLoop));
+  }
+  if (track) {
+    track.hidden = !on;
+    track.classList.toggle("on", on && trackLoop);
+    track.setAttribute("aria-pressed", String(on && trackLoop));
+  }
+  if (restart) restart.hidden = !on;
+}
+
+function setListLoop(on) {
+  listLoop = !!on;
+  localStorage.setItem("musik-list-loop", listLoop ? "1" : "0");
+  if (localListActive()) setQueueHint(listHint());
+  syncListChrome();
+}
+
+function setTrackLoop(on) {
+  trackLoop = !!on;
+  localStorage.setItem("musik-track-loop", trackLoop ? "1" : "0");
+  if (!trackLoop) trackLoopReported = false;
+  if (localListActive()) setQueueHint(listHint());
+  syncListChrome();
+}
+
+function localListIndex(id) {
+  return playlist.findIndex((t) => Number(t.id || t.track_id) === Number(id));
+}
+
+function localNextTrack(fromId) {
+  const idx = localListIndex(fromId);
+  if (idx < 0) return null;
+  if (trackLoop) return normalizeQueueTrack(playlist[idx]);
+  let next = idx + 1;
+  if (next >= playlist.length) {
+    if (!listLoop) return null;
+    next = 0;
+  }
+  return normalizeQueueTrack(playlist[next]);
+}
+
+function playLocalTrack(track, opts) {
+  if (!track) return;
+  if (!current || Number(current.id) !== Number(track.id)) trackLoopReported = false;
+  const audio = $("audio");
+  if (audio && Number(audio.dataset.trackId) === Number(track.id)) audio.dataset.trackId = "";
+  renderNow(track, opts);
+}
+
+async function reportClosing(type, reason, fromId, impression, listened, duration) {
+  try {
+    await postEvent(type, {
+      reason,
+      track_id: fromId,
+      impression_id: impression,
+      listened_sec: listened,
+      duration_sec: duration,
+    }, { hold: true });
+  } catch (_) {}
+}
+
+async function stepLocal(fromId, delta) {
+  const gen = playbackGen;
+  const idx = localListIndex(fromId);
+  if (idx < 0) return;
+  let next = idx + delta;
+  if (delta > 0 && next >= playlist.length) {
+    if (listLoop) next = 0;
+    else {
+      let moved = false;
+      try {
+        moved = await playListSuccessor();
+      } catch (e) {
+        setPlayIcon(false);
+        toast(e.message || "Конец плейлиста");
+        return;
+      }
+      if (!moved) {
+        setPlayIcon(false);
+        toast("Конец плейлиста");
+      }
+      return;
+    }
+  }
+  if (next < 0) next = 0;
+  if (gen !== playbackGen) return;
+  playLocalTrack(normalizeQueueTrack(playlist[next]));
+}
+
+function rememberMixChain(kind) {
+  const order = mixShelf.length ? mixShelf.slice() : [kind];
+  if (!order.includes(kind)) order.push(kind);
+  listChain = { family: "mix", order, index: Math.max(0, order.indexOf(kind)) };
+}
+
+function rememberUserChain(id) {
+  const order = (playlistCache || []).map((p) => p.id);
+  if (!order.some((item) => Number(item) === Number(id))) order.push(id);
+  const index = order.findIndex((item) => Number(item) === Number(id));
+  listChain = { family: "playlist", order, index: index < 0 ? 0 : index };
+}
+
+async function playUserPlaylist(id) {
+  const data = await api(`/api/playlists/${id}/play`, { method: "POST", body: "{}" });
+  rememberUserChain(id);
+  applyPlayPayload(data);
+  setView("player");
+  return data;
+}
+
+async function playListSuccessor() {
+  if (!listChain) return false;
+  const next = listChain.order[listChain.index + 1];
+  if (next == null || next === "") return false;
+  if (listChain.family === "mix") {
+    await playMix(next);
+    return true;
+  }
+  if (listChain.family === "playlist") {
+    await playUserPlaylist(next);
+    return true;
+  }
+  return false;
+}
+
+function restartList() {
+  if (!localListActive()) return;
+  const first = normalizeQueueTrack(playlist[0]);
+  if (!first) return;
+  const audio = $("audio");
+  if (current && Number(current.id) === first.id && audio) {
+    audio.currentTime = 0;
+    lastPos = 0;
+    listenedAccum = 0;
+    const seek = $("seek");
+    if (seek) seek.value = 0;
+    setSeekPct(0);
+    $("time-cur").textContent = "0:00";
+    if (audio.paused) audio.play().then(() => setPlayIcon(true)).catch(() => {});
+    return;
+  }
+  playLocalTrack(first);
+}
+
+function movePlaylistItem(from, to) {
+  if (!localListActive()) return;
+  if (from === to || from < 0 || to < 0 || from >= playlist.length || to >= playlist.length) return;
+  const [item] = playlist.splice(from, 1);
+  playlist.splice(to, 0, item);
+  renderPlaylist(playlist);
+  const modal = $("queue-modal");
+  if (modal && !modal.hidden) openQueueModal();
+}
+
+function appendLocalRow(ol, track, index, now, closeModal) {
+  const id = track.id || track.track_id;
+  const li = document.createElement("li");
+  li.className = "playlist-row";
+  li.draggable = true;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "playlist-item";
+  if (id) btn.dataset.trackId = String(id);
+  if (now) btn.classList.add("current");
+  btn.innerHTML = queueRowHTML(track, index, { now });
+  bindTrackButton(btn, () => {
+    if (closeModal) closeQueueModal();
+    jumpTo(id, track.position ?? index).catch((e) => toast(e.message || String(e)));
+  });
+  li.append(btn);
+  li.addEventListener("dragstart", (e) => {
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", String(index));
+    li.classList.add("dragging");
+  });
+  li.addEventListener("dragend", () => {
+    li.classList.remove("dragging");
+    suppressRowClick = true;
+    setTimeout(() => {
+      suppressRowClick = false;
+    }, 0);
+  });
+  li.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    li.classList.add("drop-target");
+  });
+  li.addEventListener("dragleave", () => li.classList.remove("drop-target"));
+  li.addEventListener("drop", (e) => {
+    e.preventDefault();
+    li.classList.remove("drop-target");
+    const raw = e.dataTransfer.getData("text/plain");
+    if (raw === "") return;
+    const from = Number(raw);
+    if (!Number.isInteger(from)) return;
+    movePlaylistItem(from, index);
+  });
+  ol.appendChild(li);
 }
 
 function updateQueueOpenButton() {
@@ -1503,6 +1726,15 @@ function openQueueModal() {
   $("queue-modal-title").textContent =
     queueKind === "playlist" ? "В этом списке" : "Дальше в радио";
   list.innerHTML = "";
+  if (queueKind === "playlist") {
+    playlist.forEach((t, i) => {
+      const id = t.id || t.track_id;
+      const now = !!(current && Number(id) === Number(current.id));
+      appendLocalRow(list, t, i, now, true);
+    });
+    modal.hidden = false;
+    return;
+  }
   currentQueue.forEach((t, i) => {
     const id = t.track_id || t.id;
     const li = document.createElement("li");
@@ -1529,17 +1761,19 @@ function closeQueueModal() {
 }
 
 function highlightPlaylist(trackId) {
-  const ol = $("playlist");
-  if (!ol || ol.hidden) return;
-  ol.querySelectorAll(".playlist-item").forEach((btn, i) => {
-    const on = Number(btn.dataset.trackId) === trackId;
-    btn.classList.toggle("current", on);
-    const pos = btn.querySelector(".pos");
-    if (pos) pos.textContent = String(i + 1);
-  });
+  for (const sel of ["#playlist", "#queue-modal-list"]) {
+    const ol = document.querySelector(sel);
+    if (!ol) continue;
+    ol.querySelectorAll(".playlist-item").forEach((btn, i) => {
+      const on = Number(btn.dataset.trackId) === Number(trackId);
+      btn.classList.toggle("current", on);
+      const pos = btn.querySelector(".pos");
+      if (pos) pos.textContent = String(i + 1);
+    });
+  }
 }
 
-async function postEvent(type, extra = {}) {
+async function postEvent(type, extra = {}, opts = {}) {
   if (!sessionId && type !== "track_start") {
     toast("Сначала запусти микс или трек");
     throw new Error("no session");
@@ -1560,23 +1794,51 @@ async function postEvent(type, extra = {}) {
     listened_sec: listenedAccum,
     ...extra,
   };
-  const data = await api("/api/events", { method: "POST", body: JSON.stringify(body) });
+  const startedAt = performance.now();
+  let data;
+  try {
+    data = await api("/api/events", { method: "POST", body: JSON.stringify(body) });
+  } catch (error) {
+    const ms = Math.round(performance.now() - startedAt);
+    const line = `${type} ${ms} мс: ${error.message || error}`;
+    console.warn("playback", line);
+    toast(line);
+    throw error;
+  }
+  const spent = Math.round(performance.now() - startedAt);
+  if (spent >= 800) {
+    const line = `${type} ${spent} мс`;
+    console.warn("playback", line);
+    toast(line);
+  }
   if (data.session_id) setSession(data.session_id);
   if (data.maturity) renderMaturity(data.maturity);
   if (data.name) $("mode-label").textContent = data.name;
   syncRadioChrome(data);
+  // A fixed list is played from the array already on screen. The server's
+  // next track and original order would undo a local move, loop, or skip.
+  const steer = !opts.hold && !localListActive();
   const refreshList = type === "skip" || type === "track_end" || type === "like" || type === "dislike";
-  if (refreshList) {
-    if (Array.isArray(data.tracks)) {
+  if (refreshList && steer) {
+    if (Array.isArray(data.tracks) && data.tracks.length > 0) {
       playlist = data.tracks;
       renderPlaylist(playlist, data.index);
       $("queue").hidden = true;
       $("playlist").hidden = false;
     } else if (data.queue) {
+      listChain = null;
       renderQueue(data.queue);
       $("playlist").hidden = true;
       $("queue").hidden = false;
     }
+  }
+  if (!steer) {
+    if (type === "dislike") {
+      if (data.ignored) toast("Уже дизлайк");
+      else toast("Дизлайк");
+      setRatingUI(data.rating || type);
+    }
+    return data;
   }
   if (closing && data.ignored) {
     const nextId = Number(data.next?.id || data.next_id || 0);
@@ -1598,6 +1860,37 @@ async function postEvent(type, extra = {}) {
   return data;
 }
 
+function setViewPlayerUnlessMap() {
+  // Playing from the map (or while already on it) should keep the graph in view.
+  if (mapVisible() || (libTab === "map" && $("view-library")?.classList.contains("active"))) {
+    noteMapListen(current);
+    requestMap();
+    return;
+  }
+  setView("player");
+}
+
+async function startDeezerEnrich() {
+  const button = $("btn-deezer");
+  const listed = await api("/api/jobs?limit=20").catch(() => null);
+  const active = (listed?.jobs || []).some(
+    (job) => job.kind === "deezer" && (job.status === "pending" || job.status === "running")
+  );
+  if (active) {
+    toast("Уже ищу обложки и тексты");
+    return;
+  }
+  if (button) button.disabled = true;
+  try {
+    const job = await api("/api/jobs/deezer", { method: "POST", body: "{}" });
+    const id = job?.id || job?.job_id;
+    toast(id ? `Ищу обложки и тексты, задача #${id}` : "Ищу обложки и тексты");
+    await refreshBackgroundJobs().catch(() => {});
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 async function startRadio(seed) {
   const body = {};
   if (seed && typeof seed === "object") {
@@ -1607,12 +1900,13 @@ async function startRadio(seed) {
     if (seed.proximity) body.proximity = seed.proximity;
     if (seed.session_id) body.session_id = seed.session_id;
     if (seed.station) body.station = seed.station;
+    if (seed.allow_track_ids) body.allow_track_ids = seed.allow_track_ids;
   } else if (seed) {
     body.seed_track_id = seed;
   }
   const data = await api("/api/radio/start", { method: "POST", body: JSON.stringify(body) });
   applyPlayPayload(data);
-  setView("player");
+  setViewPlayerUnlessMap();
   return data;
 }
 
@@ -1643,8 +1937,9 @@ function syncRadioChrome(data) {
 
 async function playFixed(body) {
   const data = await api("/api/play", { method: "POST", body: JSON.stringify(body) });
+  listChain = null;
   applyPlayPayload(data);
-  setView("player");
+  setViewPlayerUnlessMap();
   return data;
 }
 
@@ -1655,8 +1950,9 @@ async function playMix(kind, cardEl, opts = {}) {
       method: "POST",
       body: JSON.stringify(opts),
     });
+    rememberMixChain(kind);
     applyPlayPayload(data);
-    setView("player");
+    setViewPlayerUnlessMap();
   } finally {
     if (cardEl) cardEl.classList.remove("busy");
   }
@@ -1673,6 +1969,11 @@ function bindTrackButton(btn, onClick) {
     if (Math.abs(e.clientY - startY) > 8) moved = true;
   });
   btn.addEventListener("click", (e) => {
+    if (suppressRowClick) {
+      suppressRowClick = false;
+      e.preventDefault();
+      return;
+    }
     if (moved) {
       e.preventDefault();
       return;
@@ -1682,6 +1983,14 @@ function bindTrackButton(btn, onClick) {
 }
 
 async function jumpTo(trackId, index) {
+  if (localListActive()) {
+    const found = localListIndex(trackId);
+    const at = found >= 0 ? found : index;
+    const track = normalizeQueueTrack(playlist[at]);
+    if (!track || (current && track.id === Number(current.id))) return;
+    playLocalTrack(track);
+    return;
+  }
   if (!sessionId) throw new Error("no session");
   if (current && Number(trackId) === Number(current.id)) {
     return;
@@ -1732,6 +2041,7 @@ async function loadMixes() {
   week.innerHTML = "";
 
   const data = await api("/api/mixes");
+  mixShelf = (data.mixes || []).map((m) => m.kind);
   main.innerHTML = "";
   const todayKey = data.today_weekday;
   $("mix-hint").textContent = todayKey
@@ -1832,7 +2142,7 @@ function renderEntityShelf(el, items, kind) {
         ${entityCoverHtml(item.artwork, item.title)}
         <strong>${escapeHtml(item.title)}</strong>
         <span>${escapeHtml(item.artist || "")}</span>
-        <div class="mix-meta">${fav ? "в любимых · " : ""}${
+        <div class="mix-meta">${
           item.explanation ? escapeHtml(item.explanation) : fmtTime(item.duration || 0)
         }</div>`;
       btn.appendChild(
@@ -2126,22 +2436,29 @@ const MAP_PLAY_LIMIT = 500;
 const MAP_REFRESH_MS = 120000;
 const MAP_LAYERS_KEY = "musik_map_layers";
 const MAP_LAYERS = [
-  ["heat", "Тепло"],
-  ["favorites", "Любимое"],
+  ["similar", "Связи звучания"],
   ["transitions", "Мои переходы"],
-  ["similar", "Похожие"],
-  ["artists", "Артисты"],
-  ["focus", "Связи трека"],
-  ["islands", "Острова"],
+  ["favorites", "Любимое"],
+  ["focus", "Подсветка узла"],
+  ["artists", "Цепочки артистов"],
+  ["islands", "Подписи островов"],
 ];
 const MAP_LAYERS_DEFAULT = {
-  heat: true,
-  favorites: false,
+  similar: true,
   transitions: true,
-  similar: false,
-  artists: false,
+  favorites: true,
   focus: true,
-  islands: true,
+  artists: false,
+  islands: false,
+  heat: false,
+};
+const MAP_TASTE_KEY = "musik_map_taste";
+const MAP_TASTE_DEFAULT = {
+  mode: "global",
+  colorBy: "mood",
+  sizeBy: "plays",
+  taste: "all",
+  density: 55,
 };
 // Denser than this many points on screen, neighbour lines are only noise.
 const MAP_SIMILAR_MAX = 20000;
@@ -2158,6 +2475,8 @@ const libMap = {
   lasso: false,
   path: null,
   selected: null,
+  zones: [],
+  lassoSubtract: false,
   focus: -1,
   focusNbrs: null,
   view: { s: 1, tx: 0, ty: 0 },
@@ -2171,12 +2490,18 @@ const libMap = {
   gesture: null,
   wired: false,
   layers: loadMapLayers(),
+  taste: loadMapTaste(),
+  localSet: null,
   labelItems: [],
   sprite: null,
   covers: new Map(),
   coverProgress: 0,
   coverTime: 0,
   coverAnimating: false,
+  tastePos: null,
+  tasteTarget: null,
+  tasteTrail: [],
+  tasteMoving: false,
 };
 
 function loadMapLayers() {
@@ -2197,9 +2522,411 @@ function saveMapLayers() {
   }
 }
 
+function loadMapTaste() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(MAP_TASTE_KEY) || "null");
+    if (saved && typeof saved === "object") return { ...MAP_TASTE_DEFAULT, ...saved };
+  } catch {}
+  return { ...MAP_TASTE_DEFAULT };
+}
+
+function saveMapTaste() {
+  try {
+    localStorage.setItem(MAP_TASTE_KEY, JSON.stringify(libMap.taste));
+  } catch {}
+}
+
+function syncMapTasteControls() {
+  const t = libMap.taste;
+  const set = (id, value) => { const el = $(id); if (el) el.value = value; };
+  set("map-mode", t.mode);
+  set("map-color-by", t.colorBy);
+  set("map-size-by", t.sizeBy);
+  set("map-taste", t.taste);
+  const density = $("map-density");
+  if (density) density.value = String(t.density);
+  syncMapDensitySeg();
+}
+
+function mapDensityHint(density) {
+  if (density <= 25) return "Мало линий: только самые близкие по звучанию соседи.";
+  if (density <= 70) return "Обычный граф: у каждого трека несколько похожих связей.";
+  return "Много линий: почти все ближайшие соседи — граф гуще.";
+}
+
+function syncMapDensitySeg() {
+  const density = Number(libMap.taste.density) || 55;
+  const nearest = [15, 55, 90].reduce((a, b) => Math.abs(b - density) < Math.abs(a - density) ? b : a);
+  document.querySelectorAll("#map-density-seg .map-seg-btn").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.density) === nearest));
+  });
+  const hint = $("map-density-hint");
+  if (hint) hint.textContent = mapDensityHint(density);
+}
+
+function drawMapAtmosphere(t) {
+  const canvas = $("map-bg");
+  if (!canvas || !libMap.w) return;
+  const ctx = canvas.getContext("2d");
+  const col = mapColors();
+  const { w, h, dpr } = libMap;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = col.bg;
+  ctx.fillRect(0, 0, w, h);
+
+  const time = (t || performance.now()) * 0.00004;
+  const blobs = [
+    { x: 0.22 + Math.sin(time) * 0.04, y: 0.28 + Math.cos(time * 0.8) * 0.03, r: 0.42, c: col.accent, a: 0.14 },
+    { x: 0.78 + Math.cos(time * 0.7) * 0.05, y: 0.62 + Math.sin(time * 0.9) * 0.04, r: 0.38, c: col.accent2, a: 0.12 },
+    { x: 0.52 + Math.sin(time * 1.1) * 0.03, y: 0.82 + Math.cos(time) * 0.02, r: 0.34, c: col.fg, a: 0.05 },
+    { x: 0.12 + Math.cos(time * 0.5) * 0.02, y: 0.78, r: 0.28, c: col.accent2, a: 0.07 },
+  ];
+  for (const b of blobs) {
+    const x = b.x * w, y = b.y * h, R = b.r * Math.max(w, h);
+    const g = ctx.createRadialGradient(x, y, 0, x, y, R);
+    g.addColorStop(0, b.c);
+    g.addColorStop(1, "transparent");
+    ctx.globalAlpha = b.a;
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, R, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Fine drifting dust — constellation feel.
+  ctx.fillStyle = col.fg;
+  const seed = Math.floor(time * 20);
+  for (let i = 0; i < 90; i++) {
+    const px = ((i * 97 + seed * 3) % 1000) / 1000 * w;
+    const py = ((i * 57 + seed * 5) % 1000) / 1000 * h;
+    ctx.globalAlpha = 0.035 + (i % 5) * 0.01;
+    ctx.beginPath();
+    ctx.arc(px, py, i % 4 === 0 ? 1.4 : 0.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Soft vignette so the graph sinks into the page.
+  const vig = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.2, w / 2, h / 2, Math.max(w, h) * 0.72);
+  vig.addColorStop(0, "transparent");
+  vig.addColorStop(1, col.bg);
+  ctx.globalAlpha = 0.55;
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, w, h);
+  ctx.globalAlpha = 1;
+}
+
+async function loadMapExplore() {
+  try {
+    const p = await api("/api/profile");
+    const lo = Number(p.explore_lo ?? 0.1);
+    const hi = Number(p.explore_hi ?? 0.4);
+    const mid = Math.round(((lo + hi) / 2) * 100);
+    const el = $("map-explore");
+    if (el) el.value = String(Math.max(5, Math.min(70, mid)));
+    updateMapExploreLabels();
+  } catch {}
+}
+
+function updateMapExploreLabels() {
+  const el = $("map-explore");
+  if (!el) return;
+  const v = Number(el.value) || 25;
+  const val = $("map-explore-val");
+  if (val) val.textContent = `${v}%`;
+  const hint = $("map-explore-hint");
+  if (hint) {
+    hint.textContent = v < 20
+      ? "Радио держится ближе к уже знакомому"
+      : v < 40
+        ? "Смесь знакомого и немного нового"
+        : "Радио чаще уходит в незнакомое";
+  }
+}
+
+async function saveMapExplore() {
+  const el = $("map-explore");
+  if (!el) return;
+  const mid = (Number(el.value) || 25) / 100;
+  const lo = Math.max(0, Math.min(0.6, +(mid * 0.7).toFixed(2)));
+  const hi = Math.max(0.1, Math.min(0.8, +(mid * 1.35).toFixed(2)));
+  const data = await api("/api/profile/explore", {
+    method: "PUT",
+    body: JSON.stringify({ explore_lo: lo, explore_hi: Math.max(hi, lo + 0.05) }),
+  });
+  const next = Math.round((((data.explore_lo || lo) + (data.explore_hi || hi)) / 2) * 100);
+  el.value = String(next);
+  updateMapExploreLabels();
+  toast("Вкус радио обновлён");
+}
+
+function renderMapMoods() {
+  const box = $("map-moods");
+  if (!box || !libMap.data) return;
+  box.replaceChildren();
+  const labels = (libMap.data.labels || []).slice(0, 8);
+  if (!labels.length) {
+    const empty = document.createElement("p");
+    empty.className = "map-help";
+    empty.textContent = "Настроения появятся после пересчёта карты.";
+    box.append(empty);
+    return;
+  }
+  for (const l of labels) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "map-mood";
+    b.style.setProperty("--c", l.color || "var(--accent)");
+    b.textContent = l.name;
+    b.title = "Включить как вкус радио и подсветить на карте";
+    b.onclick = () => applyMapMood(l, b).catch((e) => toast(e.message || String(e)));
+    box.append(b);
+  }
+}
+
+async function applyMapMood(label, btn) {
+  document.querySelectorAll("#map-moods .map-mood").forEach((el) => el.setAttribute("aria-pressed", "false"));
+  btn?.setAttribute("aria-pressed", "true");
+  // Visual filter: highlight tracks of this mood on the map.
+  if (libMap.data) {
+    const set = new Set();
+    for (const id of label.track_ids || []) {
+      const i = libMap.data.index.get(id);
+      if (i !== undefined) set.add(i);
+    }
+    libMap.zones = [];
+    libMap.selected = set.size ? set : null;
+    renderMapSelection();
+    libMap.dirty = true;
+    requestMap();
+  }
+  // Real taste: create/activate mood context for radio.
+  const list = (await api("/api/contexts")).contexts || [];
+  let ctx = list.find((c) => (c.name || "").toLowerCase() === String(label.name || "").toLowerCase());
+  if (!ctx) {
+    ctx = await api("/api/contexts", {
+      method: "POST",
+      body: JSON.stringify({
+        name: label.name,
+        kind: "mood",
+        influence: 1,
+        learning_enabled: true,
+        seeds: { schema_version: 1, tracks: (label.track_ids || []).slice(0, 40) },
+      }),
+    });
+  }
+  if (!sessionId) await startRadio().catch(() => {});
+  if (sessionId && ctx?.context_id) {
+    await api(`/api/contexts/${ctx.context_id}/activate`, {
+      method: "POST",
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+  }
+  toast(`Вкус: ${label.name}`);
+}
+
+async function mapSelectionToTaste() {
+  const ids = mapSelectionIds(false);
+  if (!ids.length) {
+    toast("Сначала выдели область на карте");
+    return;
+  }
+  const name = `С карты · ${ids.length}`;
+  const ctx = await api("/api/contexts", {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      kind: "mood",
+      influence: 1.2,
+      learning_enabled: true,
+      seeds: { schema_version: 1, tracks: ids.slice(0, 60) },
+    }),
+  });
+  if (!sessionId) await startRadio().catch(() => {});
+  if (sessionId && ctx?.context_id) {
+    await api(`/api/contexts/${ctx.context_id}/activate`, {
+      method: "POST",
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+  }
+  toast(`Вкус из выделения: ${ids.length} треков`);
+}
+
+function refreshMapLocalSet() {
+  const d = libMap.data;
+  if (!d || libMap.taste.mode !== "local") {
+    libMap.localSet = null;
+    return;
+  }
+  const seed = current ? d.index.get(current.id) : (libMap.focus >= 0 ? libMap.focus : undefined);
+  if (seed === undefined) {
+    libMap.localSet = null;
+    return;
+  }
+  const set = new Set([seed]);
+  if (d.k) {
+    for (let j = 0; j < d.k; j++) {
+      const t = d.nbrs[seed * d.k + j];
+      if (t >= 0) set.add(t);
+    }
+  }
+  for (const [a, b] of d.trans) {
+    if (a === seed) set.add(b);
+    if (b === seed) set.add(a);
+  }
+  libMap.localSet = set;
+}
+
 function mapVisible() {
   const el = $("lib-map");
   return !!el && !el.hidden && !!$("view-library")?.classList.contains("active");
+}
+
+function noteMapListen(track) {
+  if (!track?.id || !libMap.data) return;
+  const i = libMap.data.index.get(Number(track.id));
+  if (i === undefined) return;
+  const x = libMap.data.xs[i];
+  const y = libMap.data.ys[i];
+  const prev = libMap.tasteTrail[libMap.tasteTrail.length - 1];
+  if (!prev || prev.id !== track.id) {
+    libMap.tasteTrail.push({ x, y, id: track.id, at: performance.now() });
+    if (libMap.tasteTrail.length > 28) libMap.tasteTrail.shift();
+  }
+  libMap.tasteTarget = { x, y, i };
+  if (!libMap.tastePos) libMap.tastePos = { x, y };
+  libMap.tasteMoving = true;
+  if (mapVisible()) mapSoftFollow(x, y);
+}
+
+function mapSoftFollow(wx, wy) {
+  if (!libMap.w || !libMap.h) return;
+  const [sx, sy] = mapToScreen(wx, wy);
+  const mx = libMap.w * 0.42;
+  const my = libMap.h * 0.5;
+  const dx = sx - mx;
+  const dy = sy - my;
+  const reach = Math.min(libMap.w, libMap.h) * 0.3;
+  if (Math.hypot(dx, dy) < reach) return;
+  libMap.view.tx -= dx * 0.32;
+  libMap.view.ty -= dy * 0.32;
+  libMap.dirty = true;
+}
+
+function mapTasteHome() {
+  const d = libMap.data;
+  if (!d?.ids.length) return null;
+  let sx = 0, sy = 0, w = 0;
+  for (let i = 0; i < d.ids.length; i++) {
+    const weight = (d.plays[i] || 0) + (favoriteIds.has(d.ids[i]) ? 4 : 0);
+    if (weight <= 0) continue;
+    sx += d.xs[i] * weight;
+    sy += d.ys[i] * weight;
+    w += weight;
+  }
+  if (w < 1) return null;
+  return [sx / w, sy / w];
+}
+
+function updateMapTastePos(dt) {
+  if (!libMap.tasteTarget) {
+    libMap.tasteMoving = false;
+    return false;
+  }
+  if (!libMap.tastePos) {
+    libMap.tastePos = { x: libMap.tasteTarget.x, y: libMap.tasteTarget.y };
+    libMap.tasteMoving = false;
+    return true;
+  }
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const k = reduce ? 1 : (1 - Math.exp(-(dt || 16) / 260));
+  libMap.tastePos.x += (libMap.tasteTarget.x - libMap.tastePos.x) * k;
+  libMap.tastePos.y += (libMap.tasteTarget.y - libMap.tastePos.y) * k;
+  const dist = Math.hypot(libMap.tasteTarget.x - libMap.tastePos.x, libMap.tasteTarget.y - libMap.tastePos.y);
+  libMap.tasteMoving = dist > 0.0008;
+  return true;
+}
+
+function drawMapTasteCursor(ctx, t) {
+  const col = mapColors();
+  const home = mapTasteHome();
+  if (home) {
+    const [hx, hy] = mapToScreen(home[0], home[1]);
+    const pulse = 0.5 + 0.5 * Math.sin((t || 0) * 0.0015);
+    ctx.globalAlpha = 0.1 + 0.06 * pulse;
+    ctx.fillStyle = col.accent2;
+    ctx.beginPath();
+    ctx.arc(hx, hy, 26 + pulse * 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = col.accent2;
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([4, 5]);
+    ctx.beginPath();
+    ctx.arc(hx, hy, 14, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 0.75;
+    ctx.fillStyle = col.fg;
+    ctx.font = "600 10px var(--font, sans-serif)";
+    ctx.textAlign = "center";
+    ctx.fillText("вкус", hx, hy - 18);
+  }
+
+  const trail = libMap.tasteTrail;
+  if (trail.length > 1) {
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = col.accent;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    trail.forEach((p, k) => {
+      const [x, y] = mapToScreen(p.x, p.y);
+      if (k) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+    });
+    ctx.globalAlpha = 0.28;
+    ctx.stroke();
+    for (let k = 0; k < trail.length; k++) {
+      const [x, y] = mapToScreen(trail[k].x, trail[k].y);
+      ctx.globalAlpha = 0.12 + 0.55 * (k / (trail.length - 1));
+      ctx.fillStyle = col.accent;
+      ctx.beginPath();
+      ctx.arc(x, y, 2.2 + 2.2 * (k / (trail.length - 1)), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  if (libMap.tastePos) {
+    const [px, py] = mapToScreen(libMap.tastePos.x, libMap.tastePos.y);
+    const phase = ((t || 0) % 1800) / 1800;
+    const g = ctx.createRadialGradient(px, py, 0, px, py, 34);
+    g.addColorStop(0, col.accent);
+    g.addColorStop(1, "transparent");
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(px, py, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = col.accent;
+    ctx.beginPath();
+    ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1 - phase;
+    ctx.strokeStyle = col.fg;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(px, py, 8 + phase * 16, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = col.fg;
+    ctx.font = "600 10px var(--font, sans-serif)";
+    ctx.textAlign = "center";
+    ctx.fillText("сейчас", px, py + 22);
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = "start";
 }
 
 function prepareMap(d) {
@@ -2315,7 +3042,7 @@ function mapIslands(d) {
     if (!by.has(c)) by.set(c, []);
     by.get(c).push(i);
   }
-  const minSize = Math.max(8, d.ids.length * 0.02);
+  const minSize = Math.max(d.ids.length < 200 ? 4 : 8, d.ids.length * (d.ids.length < 200 ? 0.015 : 0.02));
   const islands = [];
   for (const members of by.values()) {
     if (members.length < minSize) continue;
@@ -2350,6 +3077,7 @@ async function loadLibraryMap() {
       joinMapProfile(libMap.data);
       libMap.loadedAt = Date.now();
       libMap.selected = null;
+      libMap.zones = [];
       libMap.focus = -1;
       renderMapChrome();
     })
@@ -2361,6 +3089,8 @@ async function loadLibraryMap() {
 
 async function showLibraryMap() {
   wireLibraryMap();
+  syncMapTasteControls();
+  refreshMapLocalSet();
   const stale = Date.now() - libMap.loadedAt > MAP_REFRESH_MS;
   if (!libMap.data || stale) {
     try {
@@ -2384,18 +3114,18 @@ function renderMapChrome() {
   const d = libMap.data;
   if (!d || !$("lib-map")) return;
   const n = d.ids.length;
-  if (libTab === "map") {
-    $("lib-count").textContent = `${n.toLocaleString("ru-RU")} из ${d.total.toLocaleString("ru-RU")} ${ruPlural(d.total, "трека", "треков", "треков")} на карте`;
-  }
   const empty = $("map-empty");
   empty.hidden = n > 0;
   empty.textContent = !d.ready
-    ? "Карта ещё не построена. Она появится после пересчёта кластеров или задачи «Карта библиотеки»."
-    : "На карте пока нет треков: им нужны аудиоэмбеддинги.";
+    ? "Граф ещё строится — подожди пересчёт или задачу «Карта библиотеки»."
+    : "Пока пусто: нужны эмбеддинги треков.";
+
+  const meta = $("map-panel-meta");
+  if (meta) meta.textContent = n ? `${n.toLocaleString("ru-RU")} узлов` : "";
 
   const select = $("map-genre");
   const keep = select.value;
-  select.innerHTML = '<option value="">Все жанры</option>';
+  select.innerHTML = '<option value="">Все</option>';
   d.genres.forEach((g, i) => {
     const opt = document.createElement("option");
     opt.value = String(i);
@@ -2404,11 +3134,15 @@ function renderMapChrome() {
   });
   select.value = keep && +keep < d.genres.length ? keep : "";
   libMap.genre = select.value === "" ? -1 : +select.value;
-  select.hidden = !d.genres.length;
+  select.disabled = !d.genres.length;
 
+  syncMapTasteControls();
+  refreshMapLocalSet();
   renderMapLayers();
   renderMapLabels();
+  renderMapMoods();
   renderMapSelection();
+  loadMapExplore().catch(() => {});
   libMap.dirty = true;
   requestMap();
 }
@@ -2418,12 +3152,11 @@ function renderMapLayers() {
   if (!box) return;
   const d = libMap.data;
   const unavailable = {
-    heat: !d.maxPlays && "Пока нет прослушиваний",
     favorites: !favoriteIds.size && "В избранном пусто",
-    transitions: !d.trans.length && "Переходов пока нет: они копятся, когда треки играют подряд",
-    similar: !d.k && "Появится после следующего пересчёта карты",
+    transitions: !d.trans.length && "Переходов пока нет",
+    similar: !d.k && "Связи появятся после пересчёта",
     artists: !d.artistGroups.length && "Нет артистов с несколькими треками",
-    islands: !d.islands.length && "Нет кластеров: они появятся после пересчёта",
+    islands: !d.islands.length && "Острова появятся после пересчёта",
   };
   box.innerHTML = "";
   for (const [key, name] of MAP_LAYERS) {
@@ -2450,6 +3183,18 @@ function renderMapLayers() {
 
 function playMapIds(ids, name) {
   return playFixed({ track_ids: ids.slice(0, MAP_PLAY_LIMIT), name }).catch((e) => toast(e.message || String(e)));
+}
+
+const MAP_ZONE_MIN = 8;
+
+async function playZoneRadio() {
+  const ids = mapSelectionIds(false);
+  if (ids.length < MAP_ZONE_MIN) {
+    toast(`Для радио нужно хотя бы ${MAP_ZONE_MIN} треков — обведи шире или нажми «Играть»`);
+    return;
+  }
+  await startRadio({ allow_track_ids: ids });
+  toast("Радио только из выделенных зон");
 }
 
 function renderMapLabels() {
@@ -2494,7 +3239,8 @@ function resizeMap() {
   libMap.w = rect.width;
   libMap.h = rect.height;
   libMap.dpr = Math.min(window.devicePixelRatio || 1, 2);
-  for (const c of [$("map-canvas"), $("map-overlay")]) {
+  for (const c of [$("map-bg"), $("map-canvas"), $("map-overlay")]) {
+    if (!c) continue;
     c.width = Math.round(rect.width * libMap.dpr);
     c.height = Math.round(rect.height * libMap.dpr);
   }
@@ -2504,10 +3250,15 @@ function resizeMap() {
 
 // The view fits the points' bounding box, so a wide map fills a wide screen.
 function mapFrame() {
+  const n = libMap.data?.ids.length || 0;
   const [x0, y0, x1, y1] = libMap.data?.bbox || [0, 0, 1, 1];
-  const bw = Math.max(x1 - x0, 0.05);
-  const bh = Math.max(y1 - y0, 0.05);
-  const base = Math.min((libMap.w - 48) / bw, (libMap.h - 48) / bh);
+  // Small libraries: keep a wider frame so a tight UMAP clump does not look
+  // like a lonely speck in the middle of nowhere.
+  const minSpan = n > 0 && n < 220 ? 0.16 : n < 600 ? 0.09 : 0.05;
+  const pad = n > 0 && n < 220 ? 84 : n < 600 ? 64 : 48;
+  const bw = Math.max(x1 - x0, minSpan);
+  const bh = Math.max(y1 - y0, minSpan);
+  const base = Math.min((libMap.w - pad) / bw, (libMap.h - pad) / bh);
   return { b: Math.max(base, 1) * libMap.view.s, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 };
 }
 
@@ -2532,7 +3283,9 @@ function mapZoomAt(px, py, k) {
 }
 
 function mapPointRadius() {
-  return Math.min(6, Math.max(2, 2.2 * Math.sqrt(libMap.view.s)));
+  const n = libMap.data?.ids.length || 0;
+  const boost = n > 0 && n < 180 ? 1.7 : n < 450 ? 1.3 : 1;
+  return Math.min(10, Math.max(2.8, 2.35 * Math.sqrt(libMap.view.s) * boost));
 }
 
 function mapCoverTarget(scale) {
@@ -2542,17 +3295,43 @@ function mapCoverTarget(scale) {
 
 function mapHighlighted(i) {
   if (libMap.selected) return libMap.selected.has(i);
-  if (libMap.genre >= 0) return libMap.data.gs[i] === libMap.genre;
+  if (libMap.genre >= 0 && libMap.data.gs[i] !== libMap.genre) return false;
+  if (libMap.localSet) return libMap.localSet.has(i);
   return null;
 }
 
+function mapGenrePalette(n) {
+  const hues = [18, 42, 160, 198, 268, 320, 8, 72];
+  return Array.from({ length: n }, (_, i) => `hsl(${hues[i % hues.length]} 42% 62%)`);
+}
+
+function mapFamiliarity(i) {
+  const d = libMap.data;
+  const plays = d.plays[i] || 0;
+  const fav = favoriteIds.has(d.ids[i]);
+  if (libMap.taste.taste === "familiar") return fav || plays > 0 ? 1 : 0.18;
+  if (libMap.taste.taste === "fresh") return fav || plays > 2 ? 0.22 : 1;
+  return 1;
+}
+
+function mapNodeRadius(i, base) {
+  const d = libMap.data;
+  const mode = libMap.taste.sizeBy;
+  if (mode === "favorites" && favoriteIds.has(d.ids[i])) return base * 1.55;
+  if (mode === "plays" && d.maxPlays > 0) {
+    const k = Math.log1p(d.plays[i]) / Math.log1p(d.maxPlays);
+    return base * (0.75 + 1.1 * k);
+  }
+  return base;
+}
+
 function mapColors() {
-  const css = getComputedStyle($("map-stage"));
+  const css = getComputedStyle(document.body);
   const c = (name, fallback) => css.getPropertyValue(name).trim() || fallback;
   return {
     muted: c("--muted", "#9a968e"),
     fg: c("--fg", "#ece8e1"),
-    bg: c("--surface", "#1a1b20"),
+    bg: c("--bg", "#12131a"),
     accent: c("--accent", "#e8a33d"),
     accent2: c("--accent2", "#5fb3a8"),
   };
@@ -2596,137 +3375,150 @@ function drawMapLayer(t) {
   const { w, h, dpr, layers } = libMap;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-
-  // Faint dot grid that pans with the map.
-  const step = 28;
-  const ox = (((libMap.view.tx + w / 2) % step) + step) % step;
-  const oy = (((libMap.view.ty + h / 2) % step) + step) % step;
-  ctx.fillStyle = col.muted;
-  ctx.globalAlpha = 0.16;
-  for (let x = ox; x < w; x += step) for (let y = oy; y < h; y += step) ctx.fillRect(x, y, 1.4, 1.4);
+  // Leave the canvas clear: atmosphere lives on #map-bg underneath.
 
   const n = d.ids.length;
   const sx = new Float32Array(n);
   const sy = new Float32Array(n);
-  const r = mapPointRadius();
-  let onScreen = 0;
-  for (let i = 0; i < n; i++) {
-    [sx[i], sy[i]] = mapToScreen(d.xs[i], d.ys[i]);
-    if (sx[i] >= -r && sy[i] >= -r && sx[i] <= w + r && sy[i] <= h + r) onScreen++;
-  }
-  const off = (i, m = r) => sx[i] < -m || sy[i] < -m || sx[i] > w + m || sy[i] > h + m;
+  const baseR = mapPointRadius();
+  const margin = Math.max(18, baseR * 4);
+  for (let i = 0; i < n; i++) [sx[i], sy[i]] = mapToScreen(d.xs[i], d.ys[i]);
+  const off = (i, m = margin) => sx[i] < -m || sy[i] < -m || sx[i] > w + m || sy[i] > h + m;
+  const visible = (i) => mapHighlighted(i) !== false;
 
-  if (layers.heat && d.maxPlays > 0) {
-    const sprite = mapHeatSprite(col.accent);
-    const R = Math.min(70, 24 * Math.sqrt(libMap.view.s));
-    const lmax = Math.log1p(d.maxPlays);
-    ctx.globalCompositeOperation = "lighter";
-    for (let i = 0; i < n; i++) {
-      if (!d.plays[i] || off(i, R)) continue;
-      ctx.globalAlpha = 0.04 + 0.22 * (Math.log1p(d.plays[i]) / lmax);
-      ctx.drawImage(sprite, sx[i] - R, sy[i] - R, R * 2, R * 2);
-    }
-    ctx.globalCompositeOperation = "source-over";
-  }
-
-  for (const l of d.labels) {
-    const [lx, ly] = mapToScreen(l.x, l.y);
-    const R = 70 * Math.sqrt(libMap.view.s);
-    const g = ctx.createRadialGradient(lx, ly, 0, lx, ly, R);
-    g.addColorStop(0, l.color);
-    g.addColorStop(1, "transparent");
-    ctx.globalAlpha = 0.22;
-    ctx.fillStyle = g;
-    ctx.fillRect(lx - R, ly - R, R * 2, R * 2);
-  }
-
-  ctx.lineWidth = 1;
-  if (layers.similar && d.k && onScreen <= MAP_SIMILAR_MAX) {
-    ctx.strokeStyle = col.fg;
-    ctx.globalAlpha = 0.09;
-    ctx.beginPath();
-    for (let i = 0; i < n; i++) {
-      if (off(i)) continue;
-      for (let j = 0; j < d.k; j++) {
-        const t = d.nbrs[i * d.k + j];
-        if (t < 0) continue;
-        ctx.moveTo(sx[i], sy[i]);
-        ctx.lineTo(sx[t], sy[t]);
+  const moodColor = new Array(n);
+  if (libMap.taste.colorBy === "mood") {
+    for (const l of d.labels) {
+      for (const id of l.track_ids || []) {
+        const i = d.index.get(id);
+        if (i !== undefined && !moodColor[i]) moodColor[i] = l.color;
       }
     }
+    // Labels only carry a mix-sized sample; paint the rest by nearest mood island.
+    if (d.labels.length) {
+      for (let i = 0; i < n; i++) {
+        if (moodColor[i]) continue;
+        let best = null, bestD = Infinity;
+        for (const l of d.labels) {
+          const dd = (d.xs[i] - l.x) ** 2 + (d.ys[i] - l.y) ** 2;
+          if (dd < bestD) { bestD = dd; best = l.color; }
+        }
+        if (best) moodColor[i] = best;
+      }
+    }
+  }
+  const genreColors = libMap.taste.colorBy === "genre" ? mapGenrePalette(d.genres.length || 1) : null;
+  const nodeColor = (i) => {
+    if (libMap.taste.colorBy === "mood" && moodColor[i]) return moodColor[i];
+    if (genreColors && d.gs[i] >= 0) return genreColors[d.gs[i]];
+    return col.muted;
+  };
+
+  // Edges first — Obsidian graph style.
+  const density = Math.max(0, Math.min(1, (libMap.taste.density || 0) / 100));
+  // Tiny graphs look nicer with fewer lines even at the same UI density.
+  const densityScale = n < 140 ? 0.55 : n < 320 ? 0.75 : 1;
+  const maxNbr = d.k ? Math.max(0, Math.ceil(d.k * density * densityScale)) : 0;
+  if (layers.similar && maxNbr && density > 0) {
+    ctx.lineCap = "round";
+    ctx.strokeStyle = col.fg;
+    ctx.lineWidth = n < 220 ? 1.15 : 1;
+    ctx.beginPath();
+    let strokes = 0;
+    for (let i = 0; i < n; i++) {
+      if (!visible(i) || off(i)) continue;
+      for (let j = 0; j < maxNbr; j++) {
+        const t = d.nbrs[i * d.k + j];
+        if (t < i || t < 0 || !visible(t)) continue;
+        ctx.moveTo(sx[i], sy[i]);
+        ctx.lineTo(sx[t], sy[t]);
+        strokes++;
+      }
+    }
+    ctx.globalAlpha = strokes > 8000 ? 0.04 : n < 220 ? 0.12 : 0.075;
     ctx.stroke();
   }
+
   if (layers.artists) {
     ctx.strokeStyle = col.accent2;
-    ctx.globalAlpha = 0.22;
+    ctx.globalAlpha = 0.14;
+    ctx.lineWidth = 1.1;
     ctx.beginPath();
     for (const g of d.artistGroups) {
+      if (!g.some(visible)) continue;
       ctx.moveTo(sx[g[0]], sy[g[0]]);
       for (let k = 1; k < g.length; k++) ctx.lineTo(sx[g[k]], sy[g[k]]);
     }
     ctx.stroke();
   }
+
   if (layers.transitions && d.trans.length) {
-    // The server sends the strongest first. Only the strongest that touch
-    // the screen are drawn, so any zoom shows paths rather than a hairball.
     let left = MAP_TRANSITIONS_SHOWN;
+    const lmax = Math.log1p(d.maxTrans || 1);
     ctx.strokeStyle = col.accent;
-    const lmax = Math.log1p(d.maxTrans);
     for (const [a, b, c] of d.trans) {
+      if (!visible(a) || !visible(b)) continue;
       if (off(a) && off(b)) continue;
       if (left-- <= 0) break;
       const k = Math.log1p(c) / lmax;
-      ctx.globalAlpha = 0.06 + 0.32 * k;
-      ctx.lineWidth = 0.6 + 1.6 * k;
+      ctx.globalAlpha = 0.05 + 0.22 * k;
+      ctx.lineWidth = 0.7 + 1.4 * k;
       mapArc(ctx, sx[a], sy[a], sx[b], sy[b]);
     }
-    ctx.lineWidth = 1;
   }
 
-  const dim = [];
-  const lit = [];
-  const plain = [];
-  for (let i = 0; i < n; i++) {
-    if (off(i)) continue;
-    const hl = mapHighlighted(i);
-    (hl === null ? plain : hl ? lit : dim).push(sx[i], sy[i]);
-  }
-  const dots = (list, fill, alpha, rr = r) => {
-    if (!list.length) return;
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = fill;
-    ctx.beginPath();
-    for (let k = 0; k < list.length; k += 2) {
-      ctx.moveTo(list[k] + rr, list[k + 1]);
-      ctx.arc(list[k], list[k + 1], rr, 0, Math.PI * 2);
+  // Soft node glow then core — like Obsidian nodes.
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < n; i++) {
+      if (!visible(i) || off(i)) continue;
+      const hl = mapHighlighted(i);
+      const fam = mapFamiliarity(i);
+      if (fam < 0.05) continue;
+      const color = nodeColor(i);
+      const rr = mapNodeRadius(i, baseR);
+      const fav = layers.favorites && favoriteIds.has(d.ids[i]);
+      if (pass === 0) {
+        const glow = rr * (fav ? 3.2 : 2.4);
+        const g = ctx.createRadialGradient(sx[i], sy[i], 0, sx[i], sy[i], glow);
+        g.addColorStop(0, color);
+        g.addColorStop(1, "transparent");
+        ctx.globalAlpha = (hl === false ? 0.03 : 0.16) * fam;
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(sx[i], sy[i], glow, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.globalAlpha = (hl === false ? 0.12 : hl === true ? 0.98 : 0.82) * fam;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(sx[i], sy[i], fav ? rr + 0.8 : rr, 0, Math.PI * 2);
+        ctx.fill();
+        if (fav) {
+          ctx.globalAlpha = 0.7 * fam;
+          ctx.strokeStyle = col.fg;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
     }
-    ctx.fill();
-  };
-  dots(plain, col.muted, 0.55);
-  dots(dim, col.muted, 0.14);
-  dots(lit, col.accent, 0.92);
-  if (layers.favorites && favoriteIds.size) {
-    const fav = [];
-    for (let i = 0; i < n; i++) if (favoriteIds.has(d.ids[i]) && !off(i)) fav.push(sx[i], sy[i]);
-    dots(fav, col.accent2, 0.95, r + 1);
   }
+
   libMap.coverAnimating = false;
   if (libMap.coverProgress > 0) {
-    const size = Math.min(48, 40 + Math.max(0, Math.log2(libMap.view.s / MAP_COVER_END)) * 4);
+    const size = Math.min(44, 34 + Math.max(0, Math.log2(libMap.view.s / MAP_COVER_END)) * 4);
     const occupied = [];
     for (let i = 0; i < n; i++) {
-      if (!d.artwork[i] || off(i, size / 2) || mapHighlighted(i) === false) continue;
+      if (!d.artwork[i] || !visible(i) || off(i, size / 2) || mapHighlighted(i) === false) continue;
       const x = sx[i] - size / 2, y = sy[i] - size / 2;
       if (occupied.some((p) => Math.abs(p[0] - x) < size + 3 && Math.abs(p[1] - y) < size + 3)) continue;
-      if (occupied.length >= 100) break;
+      if (occupied.length >= 80) break;
       occupied.push([x, y]);
       const cover = mapCoverTarget(libMap.view.s) > 0 ? mapCover(d.artwork[i]) : libMap.covers.get(d.artwork[i]);
-      if (!cover) continue;
-      if (!cover.ready) continue;
+      if (!cover?.ready) continue;
       const fade = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 1 : Math.min(1, Math.max(0, (t - cover.readyAt) / 250));
       if (fade < 1) libMap.coverAnimating = true;
-      const progress = libMap.coverProgress * fade;
-      const radius = r + (size / 2 - r) * progress;
+      const progress = libMap.coverProgress * fade * mapFamiliarity(i);
+      const radius = mapNodeRadius(i, baseR) + (size / 2 - baseR) * progress;
       const side = Math.min(cover.img.naturalWidth, cover.img.naturalHeight);
       if (!side) continue;
       ctx.save();
@@ -2737,12 +3529,6 @@ function drawMapLayer(t) {
       ctx.drawImage(cover.img, (cover.img.naturalWidth - side) / 2, (cover.img.naturalHeight - side) / 2, side, side,
         sx[i] - radius, sy[i] - radius, radius * 2, radius * 2);
       ctx.restore();
-      ctx.globalAlpha = progress * 0.7;
-      ctx.strokeStyle = col.fg;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(sx[i], sy[i], radius, 0, Math.PI * 2);
-      ctx.stroke();
     }
   }
   ctx.globalAlpha = 1;
@@ -2812,8 +3598,8 @@ function drawMapFrame(t) {
 
   const f = libMap.focus;
   if (f >= 0 && libMap.layers.focus) {
-    // Dim the map so the focused track's links read on top of every layer.
-    ctx.globalAlpha = 0.55;
+    // Dim the field so the focused node and its edges read like a local graph.
+    ctx.globalAlpha = 0.62;
     ctx.fillStyle = col.bg;
     ctx.fillRect(0, 0, libMap.w, libMap.h);
     const [fx, fy] = mapToScreen(d.xs[f], d.ys[f]);
@@ -2851,6 +3637,8 @@ function drawMapFrame(t) {
     ctx.arc(fx, fy, r + 2, 0, Math.PI * 2);
     ctx.fill();
   }
+
+  drawMapZones(ctx, col);
 
   if (libMap.path && libMap.path.length > 1) {
     ctx.beginPath();
@@ -2891,16 +3679,53 @@ function drawMapFrame(t) {
     ctx.arc(px, py, r + 1.5, 0, Math.PI * 2);
     ctx.fill();
   }
+  drawMapTasteCursor(ctx, t);
   ctx.globalAlpha = 1;
-  return i !== undefined;
+  return i !== undefined || libMap.tasteMoving || !!libMap.tastePos;
+}
+
+function drawMapZones(ctx, col) {
+  const zones = libMap.zones || [];
+  for (const zone of zones) {
+    if (!zone.poly || zone.poly.length < 3) continue;
+    ctx.beginPath();
+    zone.poly.forEach(([x, y], k) => {
+      const [px, py] = mapToScreen(x, y);
+      if (k) ctx.lineTo(px, py);
+      else ctx.moveTo(px, py);
+    });
+    ctx.closePath();
+    ctx.globalAlpha = 0.16;
+    ctx.fillStyle = col.accent;
+    ctx.fill();
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = col.accent;
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
 }
 
 function mapTick(t) {
   libMap.raf = 0;
-  if (!mapVisible() || !libMap.data || !libMap.w) return;
+  if (!mapVisible() || !libMap.data || !libMap.w) {
+    clearTimeout(libMap.idle);
+    libMap.idle = 0;
+    return;
+  }
+  if (libMap.taste.mode === "local") {
+    const seed = current ? libMap.data.index.get(current.id) : undefined;
+    if (seed !== libMap._localSeed) {
+      libMap._localSeed = seed;
+      refreshMapLocalSet();
+      libMap.dirty = true;
+    }
+  }
+  drawMapAtmosphere(t);
   const target = mapCoverTarget(libMap.view.s);
   const elapsed = libMap.coverTime ? Math.min(50, t - libMap.coverTime) : 16;
   libMap.coverTime = t;
+  updateMapTastePos(elapsed);
   const previous = libMap.coverProgress;
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) libMap.coverProgress = target;
   else {
@@ -2910,8 +3735,12 @@ function mapTick(t) {
   if (previous !== libMap.coverProgress || libMap.coverAnimating) libMap.dirty = true;
   const pulsing = drawMapFrame(t);
   // Animate only while something moves; otherwise look for a track change twice a second.
-  if (pulsing || libMap.path || libMap.coverProgress !== target || libMap.coverAnimating) libMap.raf = requestAnimationFrame(mapTick);
-  else libMap.idle = setTimeout(requestMap, 500);
+  if (pulsing || libMap.path || libMap.coverProgress !== target || libMap.coverAnimating || libMap.tasteMoving) {
+    libMap.raf = requestAnimationFrame(mapTick);
+  } else {
+    // Quiet graph: keep atmosphere alive, but not at full 60fps.
+    libMap.idle = setTimeout(() => requestMap(), 40);
+  }
 }
 
 function requestMap() {
@@ -3023,8 +3852,9 @@ async function showMapCard(i, px, py) {
 
 function finishMapLasso() {
   const poly = libMap.path;
+  const subtract = !!libMap.lassoSubtract;
   libMap.path = null;
-  setMapLasso(false);
+  libMap.lassoSubtract = false;
   if (!poly || poly.length < 3) {
     requestMap();
     return;
@@ -3052,8 +3882,26 @@ function finishMapLasso() {
     if (libMap.genre >= 0 && d.gs[i] !== libMap.genre) continue;
     if (inside(x, y)) picked.add(i);
   }
-  libMap.selected = picked.size ? picked : null;
-  if (!picked.size) toast("В выделенной области нет треков");
+  if (!picked.size) {
+    toast("В выделенной области нет треков");
+    requestMap();
+    return;
+  }
+  if (!libMap.zones) libMap.zones = [];
+  if (subtract) {
+    if (!libMap.selected) libMap.selected = new Set();
+    for (const i of picked) libMap.selected.delete(i);
+    for (const zone of libMap.zones) zone.indices = zone.indices.filter((i) => !picked.has(i));
+    libMap.zones = libMap.zones.filter((z) => z.indices.length);
+  } else if (!libMap.zones.length) {
+    libMap.zones = [{ poly, indices: [...picked] }];
+    libMap.selected = picked;
+  } else {
+    libMap.zones.push({ poly, indices: [...picked] });
+    if (!libMap.selected) libMap.selected = new Set();
+    for (const i of picked) libMap.selected.add(i);
+  }
+  if (libMap.selected && !libMap.selected.size) libMap.selected = null;
   renderMapSelection();
   libMap.dirty = true;
   requestMap();
@@ -3063,7 +3911,13 @@ function renderMapSelection() {
   const bar = $("map-selection");
   const n = libMap.selected?.size || 0;
   bar.hidden = !n;
-  if (n) $("map-sel-count").textContent = `${n} ${ruPlural(n, "трек", "трека", "треков")} в выделении`;
+  if (n) {
+    const zones = libMap.zones?.length || 0;
+    const zoneBit = zones > 1 ? ` · ${zones} ${ruPlural(zones, "зона", "зоны", "зон")}` : "";
+    $("map-sel-count").textContent = `${n} ${ruPlural(n, "трек", "трека", "треков")}${zoneBit}`;
+  }
+  const fromSel = $("map-taste-from-sel");
+  if (fromSel) fromSel.hidden = !n;
 }
 
 function mapSelectionIds(shuffle) {
@@ -3111,6 +3965,47 @@ function wireLibraryMap() {
     libMap.dirty = true;
     requestMap();
   };
+  const bindTaste = (id, key, cast = (v) => v) => {
+    const el = $(id);
+    if (!el) return;
+    el.onchange = () => {
+      libMap.taste[key] = cast(el.value);
+      saveMapTaste();
+      if (key === "mode") refreshMapLocalSet();
+      if (key === "density") {
+        const densVal = $("map-density-val");
+        if (densVal) densVal.textContent = `${libMap.taste.density}%`;
+      }
+      libMap.dirty = true;
+      requestMap();
+    };
+  };
+  bindTaste("map-mode", "mode");
+  bindTaste("map-color-by", "colorBy");
+  bindTaste("map-size-by", "sizeBy");
+  bindTaste("map-taste", "taste");
+  document.querySelectorAll("#map-density-seg .map-seg-btn").forEach((btn) => {
+    btn.onclick = () => {
+      libMap.taste.density = Number(btn.dataset.density) || 55;
+      saveMapTaste();
+      syncMapDensitySeg();
+      const hidden = $("map-density");
+      if (hidden) hidden.value = String(libMap.taste.density);
+      libMap.dirty = true;
+      requestMap();
+    };
+  });
+  const explore = $("map-explore");
+  if (explore) {
+    explore.oninput = updateMapExploreLabels;
+    explore.onchange = () => saveMapExplore().catch((e) => toast(e.message || String(e)));
+  }
+  $("map-taste-from-sel")?.addEventListener("click", () => {
+    mapSelectionToTaste().catch((e) => toast(e.message || String(e)));
+  });
+  $("map-sel-taste")?.addEventListener("click", () => {
+    mapSelectionToTaste().catch((e) => toast(e.message || String(e)));
+  });
   $("map-lasso").onclick = () => setMapLasso(!libMap.lasso);
   $("map-zoom-in").onclick = () => mapZoomAt(libMap.w / 2, libMap.h / 2, 1.5);
   $("map-zoom-out").onclick = () => mapZoomAt(libMap.w / 2, libMap.h / 2, 1 / 1.5);
@@ -3119,7 +4014,17 @@ function wireLibraryMap() {
     if (!document.fullscreenElement && $("lib-map").classList.contains("is-full")) setMapFull(false);
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && $("lib-map").classList.contains("is-full")) setMapFull(false);
+    if (e.key !== "Escape") return;
+    if (mapVisible() && ((libMap.zones && libMap.zones.length) || libMap.selected || libMap.path)) {
+      libMap.zones = [];
+      libMap.selected = null;
+      libMap.path = null;
+      renderMapSelection();
+      libMap.dirty = true;
+      requestMap();
+      return;
+    }
+    if ($("lib-map")?.classList.contains("is-full")) setMapFull(false);
   });
   $("map-fit").onclick = () => {
     libMap.view = { s: 1, tx: 0, ty: 0 };
@@ -3128,6 +4033,8 @@ function wireLibraryMap() {
   };
   $("map-sel-clear").onclick = () => {
     libMap.selected = null;
+    libMap.zones = [];
+    libMap.path = null;
     renderMapSelection();
     libMap.dirty = true;
     requestMap();
@@ -3135,6 +4042,9 @@ function wireLibraryMap() {
   const playSelection = (shuffle) => playMapIds(mapSelectionIds(shuffle), "Карта · выделение");
   $("map-sel-play").onclick = () => playSelection(false);
   $("map-sel-shuffle").onclick = () => playSelection(true);
+  $("map-sel-radio")?.addEventListener("click", () => {
+    playZoneRadio().catch((e) => toast(e.message || String(e)));
+  });
 
   canvas.addEventListener("pointerdown", (e) => {
     if (!libMap.data) return;
@@ -3150,6 +4060,7 @@ function wireLibraryMap() {
       const [a, b] = [...libMap.pointers.values()];
       libMap.gesture = { pinch: Math.hypot(a[0] - b[0], a[1] - b[1]), mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] };
     } else if (libMap.lasso && e.button === 0) {
+      libMap.lassoSubtract = !!e.altKey;
       libMap.path = [mapToWorld(...p)];
       libMap.gesture = null;
     } else {
@@ -3318,11 +4229,10 @@ function renderLib(q) {
         btn.innerHTML = `
           ${tileArtHTML(artistPhoto(a.artist) || a.cover, a.artist)}
           <strong>${escapeHtml(a.artist)}</strong>
-          <span>${a.tracks} треков</span>
-          <div class="mix-meta">
-            открыть
-            <span class="tiny tile-pl" data-act="radio">радио</span>
-            <span class="tiny tile-pl" data-act="playlist">в плейлист</span>
+          <span>${a.tracks} ${ruTracks(a.tracks)}</span>
+          <div class="tile-actions">
+            <span class="tile-act" data-act="radio">радио</span>
+            <span class="tile-act" data-act="playlist">в плейлист</span>
           </div>`;
         btn.onclick = (e) => {
           if (e.target.closest("[data-act=radio]")) {
@@ -3363,10 +4273,10 @@ function renderLib(q) {
         ${tileArtHTML(al.cover, al.album)}
         <strong>${escapeHtml(al.album)}</strong>
         <span>${escapeHtml(al.artistLabel || al.artist)}</span>
-        <div class="mix-meta">
-          ${al.tracks} треков
-          <span class="tiny tile-pl" data-act="radio">радио</span>
-          <span class="tiny tile-pl" data-act="playlist">в плейлист</span>
+        <div class="mix-meta">${al.tracks} ${ruTracks(al.tracks)}</div>
+        <div class="tile-actions">
+          <span class="tile-act" data-act="radio">радио</span>
+          <span class="tile-act" data-act="playlist">в плейлист</span>
         </div>`;
       btn.onclick = (e) => {
         if (e.target.closest("[data-act=radio]")) {
@@ -4379,6 +5289,15 @@ async function skipTrack() {
   const audio = $("audio");
   const fromId = current?.id;
   const impression = current?.impression_id;
+  if (localListActive()) {
+    const listened = listenedAccum;
+    const duration = audio.duration || current?.duration || 0;
+    bumpPlayback();
+    audio.pause();
+    await reportClosing("skip", "skipped", fromId, impression, listened, duration);
+    await stepLocal(fromId, 1);
+    return;
+  }
   bumpPlayback();
   audio.pause();
   const data = await postEvent("skip", {
@@ -4446,6 +5365,15 @@ async function backTrack() {
     setSeekPct(0);
     $("time-cur").textContent = "0:00";
     if (audio.paused) audio.play().then(() => setPlayIcon(true)).catch(() => {});
+    return;
+  }
+  if (localListActive()) {
+    const idx = localListIndex(current.id);
+    if (idx <= 0) {
+      audio.currentTime = 0;
+      return;
+    }
+    playLocalTrack(normalizeQueueTrack(playlist[idx - 1]));
     return;
   }
   const data = await api("/api/session/back", {
@@ -4774,7 +5702,16 @@ function wireAudio() {
       toast("Не получается воспроизвести треки подряд");
       return;
     }
-    toast(`Не удалось воспроизвести «${current.title || "трек"}», дальше`);
+    const cueAt = Number(audio.dataset.cueAt || 0);
+    const waited = cueAt ? Math.round((Date.now() - cueAt) / 1000) : 0;
+    toast(`Не удалось воспроизвести «${current.title || "трек"}» за ${waited} с, дальше`);
+    if (localListActive()) {
+      const listened = listenedAccum;
+      const duration = current?.duration || 0;
+      reportClosing("track_end", "unplayable", id, current?.impression_id, listened, duration)
+        .finally(() => stepLocal(id, 1));
+      return;
+    }
     postEvent("track_end", {
       reason: "unplayable",
       track_id: id,
@@ -4796,6 +5733,34 @@ function wireAudio() {
     // Cue the locally known next track immediately. Manual skip feels fast
     // because the tap starts the request; natural end used to sit silent for
     // the whole track_end round-trip (taste persist + queue refill).
+    if (localListActive()) {
+      const impression = current?.impression_id;
+      const listened = listenedAccum;
+      const duration = audio.duration || current?.duration || 0;
+      const nextTrack = localNextTrack(id);
+      const replaying = trackLoop && nextTrack && Number(nextTrack.id) === id;
+      if (nextTrack) playLocalTrack(nextTrack, { announce: false });
+      if (!(replaying && trackLoopReported)) {
+        if (replaying) trackLoopReported = true;
+        reportClosing("track_end", "completed", id, impression, listened, duration).then(() => {
+          if (!replaying && nextTrack && Number(current?.id) === Number(nextTrack.id)) {
+            postEvent("track_start", { track_id: nextTrack.id }).catch(() => {});
+          }
+        });
+      }
+      if (!nextTrack) {
+        playListSuccessor().then((ok) => {
+          if (!ok) {
+            setPlayIcon(false);
+            toast("Конец плейлиста");
+          }
+        }).catch((e) => {
+          setPlayIcon(false);
+          toast(e.message || "Конец плейлиста");
+        });
+      }
+      return;
+    }
     const localNext = peekLocalNext(id);
     if (localNext) renderNow(localNext, { announce: false });
     postEvent("track_end", {
@@ -4961,6 +5926,7 @@ const JOB_NAMES = {
   daily: "Daily Mix",
   album_tips: "Подсказки альбомов",
   mix_pack: "Набор миксов",
+  deezer: "Обложки и тексты",
 };
 
 const JOB_STATES = {
@@ -5030,7 +5996,7 @@ async function refreshBackgroundJobs({ initial = false } = {}) {
       const previous = knownJobStatuses.get(job.id);
       if (previous && previous !== job.status && job.status === "done") {
         toast(`${JOB_NAMES[job.kind] || job.kind} завершено`);
-        if (["full_rescan", "scan", "embed", "clusters"].includes(job.kind)) {
+        if (["full_rescan", "scan", "embed", "clusters", "deezer"].includes(job.kind)) {
           libraryChanged = true;
         }
       } else if (previous && previous !== job.status && job.status === "failed") {
@@ -5549,12 +6515,7 @@ async function loadPlaylists() {
   host.querySelectorAll("[data-play-pl]").forEach((b) => {
     b.onclick = (e) => {
       e.stopPropagation();
-      api(`/api/playlists/${b.dataset.playPl}/play`, { method: "POST", body: "{}" })
-        .then((data) => {
-          applyPlayPayload(data);
-          setView("player");
-        })
-        .catch((err) => toast(err.message || String(err)));
+      playUserPlaylist(b.dataset.playPl).catch((err) => toast(err.message || String(err)));
     };
   });
   host.querySelectorAll("[data-del-pl]").forEach((b) => {
@@ -5777,9 +6738,7 @@ async function openPlaylist(id) {
     selectedPlaylistId = null;
   };
   $("btn-pl-play-here").onclick = async () => {
-    const data = await api(`/api/playlists/${id}/play`, { method: "POST", body: "{}" });
-    applyPlayPayload(data);
-    setView("player");
+    await playUserPlaylist(id);
   };
   $("btn-pl-radio").onclick = async () => {
     const data = await api(`/api/playlists/${id}/radio`, { method: "POST", body: "{}" });
@@ -6431,9 +7390,16 @@ function wireTheme() {
 
 /* plugin-panels */
 const pluginJobWatch = {};
+const pluginAuthPoll = {};
+
+function isOriginalPluginUI() {
+  const ui = document.documentElement.dataset.ui || "";
+  return ui !== "rainedev" && ui !== "mozgolika";
+}
 
 function clearPluginTabs() {
   document.querySelectorAll("[data-plugin-tab], [data-plugin-view]").forEach((el) => el.remove());
+  stopAllPluginAuthPolls();
 }
 
 async function loadPluginTabs() {
@@ -6445,17 +7411,33 @@ async function loadPluginTabs() {
   renderPluginTabs(catalog.plugins || []);
 }
 
+function pluginHasWork(plugin) {
+  if (!plugin || !/^[a-z][a-z0-9-]{0,62}$/.test(plugin.id || "")) return false;
+  const caps = plugin.capabilities || [];
+  return caps.includes("library.import_url")
+    || caps.includes("library.search")
+    || caps.includes("account.auth");
+}
+
 function renderPluginTabs(plugins) {
   clearPluginTabs();
+  const usable = (plugins || []).filter((plugin) => pluginHasWork(plugin));
+  if (!usable.length) return;
+  if (isOriginalPluginUI()) {
+    renderImportHub(usable);
+    return;
+  }
+  renderLegacyPluginTabs(usable);
+}
+
+function renderLegacyPluginTabs(plugins) {
   const navs = document.querySelectorAll("nav.tabs, nav.mobile-nav");
   const main = document.querySelector("main");
   if (!main) return;
   for (const plugin of plugins) {
-    if (!plugin || !/^[a-z][a-z0-9-]{0,62}$/.test(plugin.id || "")) continue;
-    const caps = plugin.capabilities || [];
-    const canSearch = caps.includes("library.search");
-    const canImport = caps.includes("library.import_url");
-    if (!canImport) continue;
+    const canSearch = (plugin.capabilities || []).includes("library.search");
+    const canImport = (plugin.capabilities || []).includes("library.import_url");
+    const canAuth = (plugin.capabilities || []).includes("account.auth");
     const label = plugin.name || plugin.id;
     const viewName = "plugin-" + plugin.id;
     navs.forEach((nav) => {
@@ -6490,6 +7472,10 @@ function renderPluginTabs(plugins) {
     const panel = document.createElement("div");
     panel.className = "plugin-import";
     panel.hidden = true;
+    if (canAuth) {
+      section.append(buildPluginAuthCard(plugin));
+      refreshPluginAuth(section).catch(console.error);
+    }
     if (canSearch) section.append(pluginSearchForm(plugin, status, panel));
     if (canImport) section.append(pluginAddressForm(plugin, status, panel));
     section.append(status, panel);
@@ -6503,9 +7489,343 @@ function renderPluginTabs(plugins) {
   }
 }
 
-function pluginSearchForm(plugin, status, panel) {
+function renderImportHub(plugins) {
+  const navs = document.querySelectorAll("nav.tabs, nav.mobile-nav");
+  const main = document.querySelector("main");
+  if (!main) return;
+  const viewName = "import";
+  navs.forEach((nav) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "tab";
+    button.dataset.view = viewName;
+    button.dataset.pluginTab = "hub";
+    button.textContent = "Импорт";
+    button.addEventListener("click", () => setView(viewName));
+    const foot = nav.querySelector(".nav-foot");
+    if (foot) nav.insertBefore(button, foot);
+    else nav.append(button);
+  });
+
+  const section = document.createElement("section");
+  section.id = "view-" + viewName;
+  section.className = "view import-hub";
+  section.dataset.pluginView = "hub";
+
+  const head = document.createElement("div");
+  head.className = "import-hub-head";
+  head.innerHTML = `
+    <h1 class="page-title">Импорт</h1>
+    <p class="sub">Найди трек или вставь ссылку — musik скачает в библиотеку и просканирует сам.</p>`;
+  section.append(head);
+
+  const sources = document.createElement("div");
+  sources.className = "import-sources";
+  sources.setAttribute("role", "tablist");
+  sources.setAttribute("aria-label", "Источник");
+
+  const panes = document.createElement("div");
+  panes.className = "import-panes";
+
+  plugins.forEach((plugin, index) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "import-source" + (index === 0 ? " active" : "");
+    btn.dataset.source = plugin.id;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", index === 0 ? "true" : "false");
+    btn.textContent = plugin.name || plugin.id;
+    sources.append(btn);
+
+    const pane = document.createElement("div");
+    pane.className = "import-pane" + (index === 0 ? " active" : "");
+    pane.dataset.pane = plugin.id;
+    pane.hidden = index !== 0;
+    pane.append(buildImportPane(plugin));
+    panes.append(pane);
+
+    btn.addEventListener("click", () => {
+      sources.querySelectorAll(".import-source").forEach((el) => {
+        el.classList.toggle("active", el === btn);
+        el.setAttribute("aria-selected", el === btn ? "true" : "false");
+      });
+      panes.querySelectorAll(".import-pane").forEach((el) => {
+        const on = el.dataset.pane === plugin.id;
+        el.classList.toggle("active", on);
+        el.hidden = !on;
+      });
+      pane.querySelector("input")?.focus();
+      if ((plugin.capabilities || []).includes("account.auth")) refreshPluginAuth(pane).catch(console.error);
+    });
+  });
+
+  section.append(sources, panes);
+  main.append(section);
+  const first = plugins[0];
+  if ((first?.capabilities || []).includes("account.auth")) {
+    const pane = panes.querySelector(`[data-pane="${first.id}"]`);
+    if (pane) refreshPluginAuth(pane).catch(console.error);
+  }
+}
+
+function buildImportPane(plugin) {
+  const wrap = document.createElement("div");
+  wrap.className = "import-pane-body";
+  wrap.dataset.pluginId = plugin.id;
+
+  if ((plugin.capabilities || []).includes("account.auth")) {
+    wrap.append(buildPluginAuthCard(plugin));
+  }
+
+  const status = document.createElement("p");
+  status.className = "status-line plugin-status";
+  status.hidden = true;
+  const panel = document.createElement("div");
+  panel.className = "plugin-import import-progress";
+  panel.hidden = true;
+
+  const canSearch = (plugin.capabilities || []).includes("library.search");
+  const canImport = (plugin.capabilities || []).includes("library.import_url");
+  wrap.append(status);
+  if (canSearch) {
+    const searchBlock = document.createElement("div");
+    searchBlock.className = "import-block";
+    const label = document.createElement("h2");
+    label.className = "import-block-title";
+    label.textContent = "Поиск";
+    searchBlock.append(label, pluginSearchForm(plugin, status, panel, true));
+    const list = document.createElement("ul");
+    list.className = "plugin-results import-results";
+    list.dataset.pluginResults = plugin.id;
+    searchBlock.append(list);
+    wrap.append(searchBlock);
+  }
+
+  if (canImport) {
+    const linkBlock = document.createElement("div");
+    linkBlock.className = "import-block";
+    const linkTitle = document.createElement("h2");
+    linkTitle.className = "import-block-title";
+    linkTitle.textContent = "Ссылка";
+    const hint = document.createElement("p");
+    hint.className = "sub import-hint";
+    hint.textContent = plugin.description || "Адрес, который понимает этот источник";
+    linkBlock.append(linkTitle, hint, pluginAddressForm(plugin, status, panel, true));
+    wrap.append(linkBlock);
+  }
+  wrap.append(panel);
+  return wrap;
+}
+
+function stopAllPluginAuthPolls() {
+  Object.keys(pluginAuthPoll).forEach((id) => stopPluginAuthPoll(id));
+}
+
+function stopPluginAuthPoll(pluginId) {
+  const poll = pluginAuthPoll[pluginId];
+  if (!poll) return;
+  if (poll.timer) clearInterval(poll.timer);
+  delete pluginAuthPoll[pluginId];
+}
+
+function buildPluginAuthCard(plugin) {
+  const card = document.createElement("section");
+  card.className = "plugin-auth";
+  card.dataset.pluginAuth = plugin.id;
+  card.innerHTML = `
+    <div class="plugin-auth-top">
+      <div>
+        <h2 class="import-block-title">Аккаунт</h2>
+        <p class="sub plugin-auth-state">Проверяем вход…</p>
+      </div>
+      <div class="plugin-auth-actions"></div>
+    </div>
+    <div class="plugin-auth-body" hidden></div>
+    <p class="plugin-auth-warn sub" hidden></p>`;
+  return card;
+}
+
+function refreshPluginAuth(root) {
+  const card = root?.querySelector?.("[data-plugin-auth]");
+  if (!card) return;
+  return refreshPluginAuthCard(card);
+}
+
+async function refreshPluginAuthCard(card) {
+  const pluginId = card.dataset.pluginAuth;
+  const state = card.querySelector(".plugin-auth-state");
+  const actions = card.querySelector(".plugin-auth-actions");
+  const body = card.querySelector(".plugin-auth-body");
+  const warn = card.querySelector(".plugin-auth-warn");
+  if (!pluginId || !state || !actions || !body || !warn) return;
+  stopPluginAuthPoll(pluginId);
+  body.hidden = true;
+  body.replaceChildren();
+  actions.replaceChildren();
+  warn.hidden = true;
+  warn.textContent = "";
+  state.textContent = "Проверяем вход…";
+  try {
+    const status = await api(`/api/plugins/${encodeURIComponent(pluginId)}/auth`);
+    const methods = new Set(status.methods || []);
+    if (status.connected) {
+      const who = status.account ? `Вошли: ${status.account}` : "Вход выполнен";
+      state.textContent = status.detail ? `${who} · ${status.detail}` : who;
+      const logout = document.createElement("button");
+      logout.type = "button";
+      logout.className = "btn";
+      logout.textContent = "Выйти";
+      logout.addEventListener("click", async () => {
+        logout.disabled = true;
+        try {
+          await api(`/api/plugins/${encodeURIComponent(pluginId)}/auth`, { method: "DELETE" });
+          await refreshPluginAuthCard(card);
+        } catch (error) {
+          toast(error.message);
+          logout.disabled = false;
+        }
+      });
+      actions.append(logout);
+    } else {
+      state.textContent = methods.size ? "Нужен вход" : "Плагин не описал способ входа";
+      if (methods.has("device")) {
+        const login = document.createElement("button");
+        login.type = "button";
+        login.className = "btn primary";
+        login.textContent = "Войти по коду";
+        login.addEventListener("click", () => startPluginDeviceLogin(card).catch((error) => toast(error.message)));
+        actions.append(login);
+      }
+      if (methods.has("secret")) {
+        const paste = document.createElement("button");
+        paste.type = "button";
+        paste.className = "btn";
+        paste.textContent = "Вставить секрет";
+        paste.addEventListener("click", () => showPluginSecretForm(card));
+        actions.append(paste);
+      }
+    }
+    if (status.warning) {
+      warn.hidden = false;
+      warn.textContent = status.warning;
+    }
+  } catch (error) {
+    state.textContent = "Вход недоступен";
+    warn.hidden = false;
+    warn.textContent = error.message || "Плагин не ответил";
+  }
+}
+
+function showPluginSecretForm(card) {
+  const pluginId = card.dataset.pluginAuth;
+  const body = card.querySelector(".plugin-auth-body");
+  body.hidden = false;
+  body.replaceChildren();
   const form = document.createElement("form");
-  form.className = "form-row";
+  form.className = "plugin-secret-form";
+  const input = document.createElement("input");
+  input.type = "password";
+  input.required = true;
+  input.maxLength = 4096;
+  input.autocomplete = "off";
+  input.placeholder = "Секрет";
+  input.setAttribute("aria-label", "Секрет");
+  const save = document.createElement("button");
+  save.type = "submit";
+  save.className = "btn primary";
+  save.textContent = "Сохранить";
+  form.append(input, save);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    api(`/api/plugins/${encodeURIComponent(pluginId)}/auth/secret`, {
+      method: "POST",
+      body: JSON.stringify({ secret: input.value.trim() }),
+    }).then(() => refreshPluginAuthCard(card)).catch((error) => {
+      toast(error.message);
+      save.disabled = false;
+    });
+  });
+  body.append(form);
+}
+
+async function startPluginDeviceLogin(card) {
+  const pluginId = card.dataset.pluginAuth;
+  stopPluginAuthPoll(pluginId);
+  const body = card.querySelector(".plugin-auth-body");
+  const state = card.querySelector(".plugin-auth-state");
+  state.textContent = "Запрашиваем код…";
+  const start = await api(`/api/plugins/${encodeURIComponent(pluginId)}/auth/start`, { method: "POST", body: "{}" });
+  body.hidden = false;
+  body.replaceChildren();
+  const box = document.createElement("div");
+  box.className = "plugin-device";
+  box.innerHTML = `
+    <div class="plugin-device-code" aria-live="polite">${escapeHtml(start.user_code || "")}</div>
+    <div class="plugin-device-actions"></div>
+    <p class="sub plugin-device-wait">${escapeHtml(start.message || "Ждём подтверждение…")}</p>`;
+  const actions = box.querySelector(".plugin-device-actions");
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "btn primary";
+  open.textContent = "Открыть подтверждение";
+  open.addEventListener("click", () => {
+    const url = start.verification_url;
+    if (typeof url === "string" && url.startsWith("https://")) window.open(url, "_blank", "noopener");
+  });
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "btn";
+  cancel.textContent = "Отмена";
+  cancel.addEventListener("click", () => {
+    stopPluginAuthPoll(pluginId);
+    refreshPluginAuthCard(card).catch(console.error);
+  });
+  actions.append(open, cancel);
+  body.append(box);
+  state.textContent = "Подтвердите вход";
+  pluginAuthPoll[pluginId] = {
+    handle: start.handle || "",
+    intervalMs: Math.max(3000, (Number(start.interval) || 5) * 1000),
+    timer: 0,
+  };
+  const tick = async () => {
+    const pollState = pluginAuthPoll[pluginId];
+    if (!pollState) return;
+    try {
+      const poll = await api(`/api/plugins/${encodeURIComponent(pluginId)}/auth/poll`, {
+        method: "POST",
+        body: JSON.stringify({ handle: pollState.handle }),
+      });
+      if (poll.status === "authorized") {
+        stopPluginAuthPoll(pluginId);
+        await refreshPluginAuthCard(card);
+        return;
+      }
+      if (poll.status === "error") {
+        stopPluginAuthPoll(pluginId);
+        box.querySelector(".plugin-device-wait").textContent = poll.error || "Код устарел — начните вход снова";
+      }
+    } catch (error) {
+      stopPluginAuthPoll(pluginId);
+      box.querySelector(".plugin-device-wait").textContent = error.message || "Ошибка входа";
+    }
+  };
+  pluginAuthPoll[pluginId].timer = setInterval(tick, pluginAuthPoll[pluginId].intervalMs);
+  tick();
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function pluginSearchForm(plugin, status, panel, rich = false) {
+  const form = document.createElement("form");
+  form.className = rich ? "import-search form-row" : "form-row";
   const input = document.createElement("input");
   input.type = "text";
   input.required = true;
@@ -6520,19 +7840,20 @@ function pluginSearchForm(plugin, status, panel) {
   form.append(input, button);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    const list = form.parentElement?.querySelector("[data-plugin-results]");
+    const list = form.closest(".import-pane-body, .view")?.querySelector("[data-plugin-results]");
     runPluginSearch(plugin, input.value.trim(), list, status, button, panel).catch((error) => {
       status.hidden = false;
-      status.textContent = "Не получилось";
+      status.classList.add("is-error");
+      status.textContent = error.message || "Не получилось";
       toast(error.message);
     });
   });
   return form;
 }
 
-function pluginAddressForm(plugin, status, panel) {
+function pluginAddressForm(plugin, status, panel, rich = false) {
   const form = document.createElement("form");
-  form.className = "form-row";
+  form.className = rich ? "import-link form-row" : "form-row";
   const input = document.createElement("input");
   input.type = "text";
   input.required = true;
@@ -6551,7 +7872,8 @@ function pluginAddressForm(plugin, status, panel) {
     importPluginURL(plugin.id, pluginAddress(input.value), status, panel)
       .catch((error) => {
         status.hidden = false;
-        status.textContent = "Не получилось";
+        status.classList.add("is-error");
+        status.textContent = error.message || "Не получилось";
         toast(error.message);
       })
       .finally(() => { button.disabled = false; });
@@ -6563,12 +7885,13 @@ async function runPluginSearch(plugin, query, list, status, button, panel) {
   if (!query || !list) return;
   button.disabled = true;
   status.hidden = false;
+  status.classList.remove("is-error");
   status.textContent = "Ищем…";
   list.replaceChildren();
   try {
     const data = await api(`/api/plugins/${encodeURIComponent(plugin.id)}/search`, {
       method: "POST",
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, limit: 20 }),
     });
     const items = data.items || [];
     if (!items.length) {
@@ -6576,40 +7899,142 @@ async function runPluginSearch(plugin, query, list, status, button, panel) {
       return;
     }
     status.hidden = true;
-    for (const item of items) {
-      list.append(pluginResultRow(plugin, item, status, panel));
-    }
+    renderPluginResults(list, plugin, items, status, panel);
   } finally {
     button.disabled = false;
   }
 }
 
+function pluginKindLabel(kind) {
+  return ({ track: "Трек", album: "Альбом", artist: "Исполнитель", playlist: "Плейлист" })[kind] || "";
+}
+
+function pluginImportButton(kind) {
+  return ({
+    track: "Трек в библиотеку",
+    album: "Альбом в библиотеку",
+    artist: "Артиста в библиотеку",
+    playlist: "Плейлист в библиотеку",
+  })[kind] || "В библиотеку";
+}
+
+function pluginSentLabel(kind) {
+  return ({
+    track: "Трек в библиотеке",
+    album: "Альбом в библиотеке",
+    artist: "Артист в библиотеке",
+    playlist: "Плейлист в библиотеке",
+  })[kind] || "В библиотеке";
+}
+
+function pluginSourceLabel(item) {
+  const kind = pluginKindLabel(item?.kind) || "Трек";
+  const title = String(item?.title || "").trim();
+  return title ? `${kind} · ${title}` : kind;
+}
+
+const PLUGIN_RESULT_GROUPS = [
+  ["artist", "Артисты"],
+  ["album", "Альбомы"],
+  ["track", "Треки"],
+  ["playlist", "Плейлисты"],
+];
+
+function renderPluginResults(list, plugin, items, status, panel) {
+  list.replaceChildren();
+  const used = new Set();
+  for (const [kind, label] of PLUGIN_RESULT_GROUPS) {
+    const group = items.filter((item) => (item.kind || "track") === kind);
+    if (!group.length) continue;
+    used.add(kind);
+    const head = document.createElement("li");
+    head.className = "import-result-kind";
+    head.textContent = label;
+    list.append(head);
+    for (const item of group) list.append(pluginResultRow(plugin, item, status, panel));
+  }
+  const rest = items.filter((item) => !used.has(item.kind || "track"));
+  for (const item of rest) list.append(pluginResultRow(plugin, item, status, panel));
+}
+
+function setImportMark(text, message) {
+  let mark = text.querySelector(".import-sent");
+  if (!message) {
+    mark?.remove();
+    return;
+  }
+  if (!mark) {
+    mark = document.createElement("span");
+    mark.className = "import-sent";
+    text.append(mark);
+  }
+  mark.textContent = message;
+}
+
 function pluginResultRow(plugin, item, status, panel) {
   const row = document.createElement("li");
-  row.className = "plugin-result";
+  row.className = "plugin-result" + (isOriginalPluginUI() ? " import-result" : "");
+  if (isOriginalPluginUI()) {
+    const art = document.createElement("div");
+    art.className = "import-result-art";
+    if (item.cover) {
+      const img = document.createElement("img");
+      img.src = item.cover;
+      img.alt = "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      art.append(img);
+    } else {
+      art.textContent = (item.title || "?").slice(0, 1).toUpperCase();
+    }
+    row.append(art);
+  }
   const text = document.createElement("div");
   text.className = "plugin-result-text";
   const title = document.createElement("strong");
   title.textContent = item.title || "";
   const meta = document.createElement("span");
   const bits = [];
-  if (item.artist) bits.push(item.artist);
+  const kind = pluginKindLabel(item.kind);
+  if (kind) bits.push(kind);
+  if (item.artist && item.artist !== item.title) bits.push(item.artist);
+  if (item.album && item.album !== item.title) bits.push(item.album);
   if (Number.isFinite(item.duration)) bits.push(fmtTime(item.duration));
   meta.textContent = bits.join(" · ");
   text.append(title, meta);
   const button = document.createElement("button");
   button.type = "button";
   button.className = "btn";
-  button.textContent = "В библиотеку";
+  button.textContent = pluginImportButton(item.kind);
   button.addEventListener("click", () => {
+    const label = button.textContent;
     button.disabled = true;
-    importPluginURL(plugin.id, item.url, status, panel)
-      .catch((error) => {
-        status.hidden = false;
-        status.textContent = "Не получилось";
-        toast(error.message);
+    row.dataset.import = "running";
+    setImportMark(text, "Уходит в библиотеку…");
+    importPluginURL(plugin.id, item.url, status, panel, item)
+      .then((job) => {
+        if (!job) return;
+        if (job.status === "done") {
+          row.dataset.import = "done";
+          button.textContent = "В библиотеке";
+          setImportMark(text, pluginSentLabel(item.kind));
+          return;
+        }
+        row.dataset.import = job.status === "cancelled" ? "cancelled" : "error";
+        button.disabled = false;
+        button.textContent = label;
+        setImportMark(text, job.status === "cancelled" ? "Отменено" : "Не ушло в библиотеку");
       })
-      .finally(() => { button.disabled = false; });
+      .catch((error) => {
+        row.dataset.import = "error";
+        button.disabled = false;
+        button.textContent = label;
+        setImportMark(text, "Не ушло в библиотеку");
+        status.hidden = false;
+        status.classList.add("is-error");
+        status.textContent = error.message || "Не получилось";
+        toast(error.message);
+      });
   });
   row.append(text, button);
   return row;
@@ -6623,9 +8048,10 @@ function pluginAddress(value) {
   return `${match[0].split(":")[0].toLowerCase()}://${tail}`;
 }
 
-async function importPluginURL(pluginId, url, status, panel) {
+async function importPluginURL(pluginId, url, status, panel, source) {
   status.hidden = false;
-  status.textContent = "Ставим в очередь…";
+  status.classList.remove("is-error");
+  status.textContent = source ? `${pluginSourceLabel(source)} · ставим в очередь…` : "Ставим в очередь…";
   if (panel) {
     panel.hidden = true;
     panel.replaceChildren();
@@ -6634,18 +8060,18 @@ async function importPluginURL(pluginId, url, status, panel) {
     method: "POST",
     body: JSON.stringify({ url }),
   });
-  await watchPluginJob(pluginId, job.id, status, panel);
+  return watchPluginJob(pluginId, job.id, status, panel, source);
 }
 
-async function watchPluginJob(pluginId, jobId, status, panel) {
+async function watchPluginJob(pluginId, jobId, status, panel, source) {
   const token = (pluginJobWatch[pluginId] || 0) + 1;
   pluginJobWatch[pluginId] = token;
   for (;;) {
-    if (pluginJobWatch[pluginId] !== token) return;
+    if (pluginJobWatch[pluginId] !== token) return null;
     const job = await api(`/api/plugin-jobs/${encodeURIComponent(jobId)}`);
-    if (pluginJobWatch[pluginId] !== token) return;
-    renderPluginImport(status, panel, job);
-    if (job.status === "done" || job.status === "error" || job.status === "cancelled") return;
+    if (pluginJobWatch[pluginId] !== token) return null;
+    renderPluginImport(status, panel, job, jobId, source);
+    if (job.status === "done" || job.status === "error" || job.status === "cancelled") return job;
     await new Promise((resolve) => setTimeout(resolve, 800));
   }
 }
@@ -6673,23 +8099,24 @@ function pluginImportItems(job) {
   ));
 }
 
-function pluginJobLabel(job) {
+function pluginJobLabel(job, source) {
   const progress = job.progress || {};
   const items = pluginImportItems(job);
-  let text = PLUGIN_JOB_NAMES[job.status] || "Скачиваем";
+  let text = source ? pluginSourceLabel(source) : "";
+  text = text ? `${text} · ${PLUGIN_JOB_NAMES[job.status] || "Скачиваем"}` : (PLUGIN_JOB_NAMES[job.status] || "Скачиваем");
   if (items.length > 1) {
     const finished = items.filter((item) => item.status === "done" || item.status === "error").length;
     const current = items.some((item) => item.status === "running") ? finished + 1 : finished;
     text += ` · ${Math.min(items.length, Math.max(current, 1))} из ${items.length}`;
-  } else if (progress.message) {
+  } else if (progress.message && !source) {
     text += ` · ${progress.message}`;
   }
   if (job.error) text += ` · ${job.error}`;
   return text;
 }
 
-function renderPluginImport(status, panel, job) {
-  status.textContent = pluginJobLabel(job);
+function renderPluginImport(status, panel, job, jobId, source) {
+  status.textContent = pluginJobLabel(job, source);
   if (!panel) {
     status.hidden = false;
     return;
@@ -6721,6 +8148,23 @@ function renderPluginImport(status, panel, job) {
   fill.style.setProperty("--plugin-pct", `${pct}%`);
   bar.append(fill);
   panel.append(head, bar);
+
+  if (job.status === "running" || job.status === "pending") {
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn import-cancel";
+    cancel.textContent = "Отменить";
+    cancel.addEventListener("click", async () => {
+      cancel.disabled = true;
+      try {
+        await api(`/api/plugin-jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: "{}" });
+      } catch (error) {
+        toast(error.message);
+        cancel.disabled = false;
+      }
+    });
+    panel.append(cancel);
+  }
 
   if (!items.length) return;
   const list = document.createElement("ol");
@@ -6799,6 +8243,9 @@ function wire() {
   };
   wireAllShelves();
   $("btn-radio").onclick = () => startRadio().catch((e) => toast(e.message || String(e)));
+  if ($("btn-deezer")) {
+    $("btn-deezer").onclick = () => startDeezerEnrich().catch((e) => toast(e.message || String(e)));
+  }
   $("btn-radio-forgotten") &&
     ($("btn-radio-forgotten").onclick = () =>
       startRadio({ station: "forgotten" }).catch((e) =>
@@ -6960,6 +8407,15 @@ function wire() {
     extra.classList.toggle("open", open);
     $("btn-np-more").setAttribute("aria-expanded", String(open));
   };
+  if ($("btn-list-loop")) {
+    $("btn-list-loop").onclick = () => setListLoop(!listLoop);
+  }
+  if ($("btn-track-loop")) {
+    $("btn-track-loop").onclick = () => setTrackLoop(!trackLoop);
+  }
+  if ($("btn-list-restart")) {
+    $("btn-list-restart").onclick = () => restartList();
+  }
   $("btn-skip").onclick = () => skipTrack().catch((e) => toast(e.message || String(e)));
   $("mini-skip").onclick = (e) => {
     e.stopPropagation();
@@ -7317,6 +8773,795 @@ function wireYandex() {
   $("ym-search-form").onsubmit = (e) => searchYandex(e).catch(yandexFailed);
 }
 
+const RECAP_MONTHS = ["", "январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
+const RECAP_SHORT = ["", "янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+const RECAP_DAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
+const RECAP_DAYS_FULL = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
+const RECAP_PARTS = { morning: "Утро", afternoon: "День", evening: "Вечер", night: "Ночь" };
+const RECAP_MS = 5600;
+const RECAP_HOLD_MS = 320;
+let recapSlides = [];
+let recapIndex = 0;
+let recapHold = null;
+
+function recapClock(duration) {
+  if (!duration) return "0 мин";
+  const parts = [];
+  if (duration.days) parts.push(`${duration.days} д`);
+  if (duration.hours) parts.push(`${duration.hours} ч`);
+  if (duration.minutes || !parts.length) parts.push(`${duration.minutes} мин`);
+  return parts.join(" ");
+}
+
+function recapSpan(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  const hours = Math.floor(sec / 3600);
+  const minutes = Math.floor((sec % 3600) / 60);
+  if (hours && minutes) return `${hours} ч ${minutes} мин`;
+  if (hours) return `${hours} ч`;
+  return `${minutes} мин`;
+}
+
+function recapDate(iso) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || "");
+  if (!match) return iso || "";
+  const month = RECAP_MONTHS[Number(match[2])] || "";
+  return `${Number(match[3])} ${month}`.trim();
+}
+
+function recapArt(id, width = 640) {
+  return id ? `/api/artwork/${id}?w=${width}` : "";
+}
+
+const recapWarm = new Map();
+
+function warmRecapUrl(url) {
+  if (!url) return Promise.resolve();
+  if (recapWarm.has(url)) return recapWarm.get(url);
+  const done = new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = img.onerror = () => resolve();
+    img.src = url;
+  });
+  recapWarm.set(url, done);
+  return done;
+}
+
+function recapSlideUrls(slide) {
+  if (!slide) return [];
+  const urls = [];
+  if (slide.sharp) urls.push(recapArt(slide.sharp, 640));
+  else (slide.wash || []).forEach((id) => urls.push(recapArt(id, 256)));
+  (slide.ranks || []).forEach((row) => {
+    if (row.id) urls.push(recapArt(row.id, 96));
+  });
+  (slide.grid || []).forEach((item) => urls.push(recapArt(item.id, 256)));
+  (slide.fan || []).forEach((item) => urls.push(recapArt(item.id, 256)));
+  if (slide.shift) {
+    [slide.shift.from, slide.shift.to].forEach((pole) => {
+      if (pole?.track_id) urls.push(recapArt(pole.track_id, 256));
+    });
+  }
+  if (slide.artist) {
+    const photo = artistPhoto(slide.artist);
+    urls.push(photo ? thumbURL(photo, 640) : recapArt(slide.artistTrack, 640));
+  }
+  return [...new Set(urls.filter(Boolean))];
+}
+
+function recapCoverUrl(slides) {
+  for (const slide of slides || []) {
+    if (slide.sharp) return recapArt(slide.sharp, 96);
+    if (slide.artistTrack) return recapArt(slide.artistTrack, 96);
+    if (slide.wash?.[0]) return recapArt(slide.wash[0], 96);
+    if (slide.ranks?.[0]?.id) return recapArt(slide.ranks[0].id, 96);
+  }
+  return "";
+}
+
+function paintRecapRing(button, slides) {
+  const art = button?.querySelector(".recap-ring-art");
+  const src = recapCoverUrl(slides);
+  if (!art || !src) {
+    button?.classList.remove("has-art", "warming");
+    if (art) art.removeAttribute("src");
+    return;
+  }
+  button.classList.add("warming");
+  art.onload = () => button.classList.remove("warming");
+  art.onerror = () => {
+    button.classList.remove("has-art", "warming");
+    art.removeAttribute("src");
+  };
+  art.src = src;
+  button.classList.add("has-art");
+  warmRecapUrl(src);
+}
+
+function warmRecapSlides(slides) {
+  const list = slides || [];
+  const first = recapSlideUrls(list[0]);
+  first.forEach(warmRecapUrl);
+  const rest = [];
+  list.slice(1).forEach((slide, index) => {
+    recapSlideUrls(slide).forEach((url) => {
+      if (index < 2) warmRecapUrl(url);
+      else rest.push(url);
+    });
+  });
+  const pump = (offset = 0) => {
+    rest.slice(offset, offset + 6).forEach(warmRecapUrl);
+    if (offset + 6 < rest.length) {
+      const next = () => pump(offset + 6);
+      if (window.requestIdleCallback) requestIdleCallback(next, { timeout: 800 });
+      else setTimeout(next, 80);
+    }
+  };
+  if (rest.length) {
+    if (window.requestIdleCallback) requestIdleCallback(() => pump(0), { timeout: 400 });
+    else setTimeout(() => pump(0), 40);
+  }
+  return Promise.race([
+    Promise.all(first.map(warmRecapUrl)),
+    new Promise((resolve) => setTimeout(resolve, 700)),
+  ]);
+}
+
+function recapTrackForArtist(name, period) {
+  const key = artistKey(name);
+  if (!key) return 0;
+  const pools = [...(period.top_by_time || []), ...(period.top_tracks || []), ...(period.playlist || []), ...(period.discoveries || [])];
+  const hit = pools.find((row) => {
+    const artist = artistKey(row.artist);
+    return artist === key || artist.startsWith(`${key} `);
+  });
+  return hit?.track_id || 0;
+}
+
+function recapTastePole(pole) {
+  if (!pole) return "";
+  return [pole.artist, pole.genre].filter(Boolean).join(" · ");
+}
+
+function recapTasteWhen(pole, yearCard) {
+  if (pole?.label) return pole.label;
+  if (yearCard && pole?.month) return RECAP_MONTHS[pole.month] || "";
+  return "";
+}
+
+function recapTasteSlide(period, yearCard) {
+  const taste = period.taste;
+  if (!taste) return null;
+  const from = taste.from || {};
+  const to = taste.to || {};
+  const fromLine = recapTastePole(from);
+  const toLine = recapTastePole(to);
+  if (!fromLine && !toLine) return null;
+  const fromWhen = recapTasteWhen(from, yearCard);
+  const toWhen = recapTasteWhen(to, yearCard);
+  const movedArtist = to.artist && to.artist !== from.artist;
+  const movedGenre = to.genre && to.genre !== from.genre;
+  const title = taste.held
+    ? (to.artist || from.artist || "тот же вкус")
+    : (movedArtist ? to.artist : movedGenre ? to.genre : to.artist || to.genre || "вкус");
+  const fromBit = [fromWhen, fromLine].filter(Boolean).join(" · ");
+  const toBit = [toWhen, toLine].filter(Boolean).join(" · ");
+  const text = taste.held
+    ? (fromWhen && toWhen ? `${fromWhen} и ${toWhen} — ${toLine}` : toLine)
+    : `${fromBit} → ${toBit}`;
+  return {
+    kicker: yearCard ? "как менялся вкус" : "вкус за месяц",
+    title,
+    text,
+    sub: taste.held ? "артист и жанр не сдвинулись" : "",
+    shift: { from, to },
+    wash: [from.track_id, to.track_id].filter(Boolean),
+  };
+}
+
+function recapNoun(n, one, few, many) {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
+}
+
+function recapPeriodSlides(period, kicker) {
+  const slides = [];
+  const yearCard = /^\d{4}$/.test(String(kicker));
+  const covers = (period.top_by_time || []).map((row) => row.track_id).filter(Boolean);
+  const wash = covers.slice(0, 4);
+  slides.push({
+    kicker,
+    title: recapClock(period.duration),
+    text: `${period.plays || 0} запусков · дослушано ${period.finishes || 0}`,
+    sub: `${period.active_days || 0} дн. · ${period.distinct_tracks || 0} треков · ${period.distinct_artists || 0} артистов`,
+    wash: wash.slice(0, 1),
+  });
+  if (period.opener?.track_id) {
+    slides.push({
+      kicker: yearCard ? "с этого начался год" : "с этого начался месяц",
+      title: period.opener.title || "трек",
+      text: period.opener.artist || "",
+      sharp: period.opener.track_id,
+    });
+  }
+  const artist = (period.top_artists || [])[0];
+  if (artist) {
+    const artistTrack = recapTrackForArtist(artist.artist, period);
+    slides.push({
+      kicker: yearCard ? "артист года" : "артист месяца",
+      title: artist.artist,
+      text: `${artist.count} запусков`,
+      artist: artist.artist,
+      artistTrack,
+      wash: artistTrack ? [artistTrack] : wash.slice(0, 1),
+    });
+  }
+  const genre = (period.top_genres || [])[0];
+  if (genre?.genre) {
+    const rest = (period.top_genres || []).slice(1, 3).map((row) => row.genre).filter(Boolean);
+    slides.push({
+      kicker: yearCard ? "жанр года" : "жанр месяца",
+      title: genre.genre,
+      text: rest.length ? `ещё ${rest.join(" · ")}` : `${genre.plays} запусков`,
+      wash: wash.slice(0, 1),
+    });
+  }
+  const hit = (period.top_tracks || [])[0];
+  if (hit?.track_id) {
+    slides.push({
+      kicker: yearCard ? "трек года" : "трек месяца",
+      title: hit.title || "трек",
+      text: `${hit.artist || ""} · ${hit.plays} ${recapNoun(hit.plays || 0, "запуск", "запуска", "запусков")}`.replace(/^ · /, ""),
+      sharp: hit.track_id,
+    });
+  }
+  const songs = (period.top_tracks || []).filter((row) => row.track_id).slice(0, 5);
+  if (songs.length >= 2) {
+    slides.push({
+      kicker: yearCard ? "топ песен" : "топ месяца",
+      title: "",
+      ranks: songs.map((row) => ({ id: row.track_id, label: row.title || "трек", detail: String(row.plays) })),
+      wash: songs.slice(0, 4).map((row) => row.track_id),
+    });
+  }
+  const artists = (period.top_artists || []).filter((row) => row.artist).slice(0, 5);
+  if (artists.length >= 2) {
+    slides.push({
+      kicker: yearCard ? "топ артистов" : "артисты месяца",
+      title: "",
+      ranks: artists.map((row) => ({
+        id: recapTrackForArtist(row.artist, period),
+        label: row.artist,
+        detail: String(row.count),
+      })),
+    });
+  }
+  if (period.rare?.artist) {
+    const catalog = period.rare.catalog_tracks || 0;
+    slides.push({
+      kicker: "редкий артист",
+      title: period.rare.artist,
+      text: `в библиотеке ${catalog} ${recapNoun(catalog, "трек", "трека", "треков")} · ${period.rare.plays || 0} ${recapNoun(period.rare.plays || 0, "запуск", "запуска", "запусков")}`,
+      artist: period.rare.artist,
+      artistTrack: period.rare.track_id,
+      wash: period.rare.track_id ? [period.rare.track_id] : wash.slice(0, 1),
+    });
+  }
+  const found = period.discoveries || [];
+  if (found.length === 1) {
+    slides.push({
+      kicker: yearCard ? "открытие года" : "открытие месяца",
+      title: found[0].artist || found[0].title || "трек",
+      text: found[0].title || "",
+      sharp: found[0].track_id,
+    });
+  } else if (found.length > 1) {
+    slides.push({
+      kicker: yearCard ? "открытия года" : "открытия месяца",
+      title: found[0].artist || "новые имена",
+      text: found.slice(1, 4).map((row) => row.artist).filter(Boolean).join(" · "),
+      grid: found.slice(0, 5).map((row) => ({ id: row.track_id })),
+      wash: found.slice(0, 4).map((row) => row.track_id),
+    });
+  }
+  const taste = recapTasteSlide(period, yearCard);
+  if (taste) slides.push(taste);
+  const track = (period.top_by_time || [])[0];
+  if (track) {
+    slides.push({
+      kicker: "дольше всего звучал",
+      title: track.title || "трек",
+      text: `${track.artist || ""} · ${recapSpan(track.listened_sec)}`.replace(/^ · /, ""),
+      sharp: track.track_id,
+    });
+  }
+  const more = (period.top_by_time || []).slice(1, 4).filter((row) => row.track_id);
+  if (more.length >= 2) {
+    slides.push({
+      kicker: "ещё звучали",
+      title: "",
+      fan: more.map((row) => ({ id: row.track_id, title: row.title || row.artist || "" })),
+      wash: more.map((row) => row.track_id),
+    });
+  }
+  const days = period.weekdays || [];
+  const peak = days.reduce((best, row) => (row.listened_sec > (best?.listened_sec || 0) ? row : best), null);
+  if (peak && peak.listened_sec > 0) {
+    const max = Math.max(...days.map((row) => row.listened_sec || 0), 1);
+    slides.push({
+      kicker: "по дням недели",
+      title: RECAP_DAYS_FULL[peak.weekday] || "день",
+      text: recapSpan(peak.listened_sec),
+      meters: days.map((row) => ({
+        label: RECAP_DAYS[row.weekday] || "",
+        width: Math.round(((row.listened_sec || 0) / max) * 100),
+      })),
+      wash: wash.slice(0, 1),
+    });
+  }
+  const parts = (period.dayparts || []).filter((row) => (row.listened_sec || 0) > 0);
+  if (parts.length) {
+    const top = [...parts].sort((a, b) => b.listened_sec - a.listened_sec)[0];
+    slides.push({
+      kicker: "часть суток · UTC",
+      title: RECAP_PARTS[top.daypart] || top.daypart,
+      text: recapSpan(top.listened_sec),
+      wash: wash.slice(0, 1),
+    });
+  }
+  if (period.busiest_day) {
+    slides.push({
+      kicker: "самый долгий день",
+      title: recapDate(period.busiest_day.date),
+      text: recapSpan(period.busiest_day.listened_sec),
+      wash: wash.slice(0, 1),
+    });
+  }
+  return slides;
+}
+
+function recapTail(year) {
+  const tail = [];
+  const months = (year.months || []).filter((row) => (row.listened_sec || 0) > 0);
+  if (months.length) {
+    const top = months.reduce((best, row) => (row.listened_sec > best.listened_sec ? row : best));
+    tail.push({
+      kicker: "самый музыкальный месяц",
+      title: RECAP_MONTHS[top.month] || "месяц",
+      text: recapSpan(top.listened_sec),
+    });
+  }
+  const list = year.playlist || [];
+  if (list.length) {
+    const trailer = list.slice(0, 10);
+    tail.push({
+      kicker: "плейлист",
+      title: `Мой ${year.year || ""}`.trim(),
+      text: `${list.length} ${recapNoun(list.length, "трек", "трека", "треков")} по числу запусков`,
+      sub: "Трейлер — первые десять",
+      scrollRanks: true,
+      ranks: list.map((row) => ({
+        id: row.track_id,
+        label: row.title || "трек",
+        detail: String(row.plays || ""),
+      })),
+      playlist: list,
+      trailer,
+      wash: trailer.slice(0, 4).map((row) => row.track_id),
+    });
+  }
+  return tail;
+}
+
+function monthRecapSlides(month) {
+  const name = RECAP_MONTHS[month?.month] || "месяц";
+  const rich = (month?.listened_sec || 0) > 0 || (month?.top_by_time || []).length > 0;
+  if (rich) return recapPeriodSlides(month, name);
+  return [{
+    kicker: name,
+    title: (month?.plays || 0) > 0 ? "Только старты" : "Пока тихо",
+    text: (month?.plays || 0) > 0
+      ? `${month.plays} запуска, дослушиваний ещё нет.`
+      : "В этом месяце запусков ещё нет.",
+  }];
+}
+
+function yearRecapSlides(year) {
+  const rich = (year?.plays || 0) > 0 || (year?.listened_sec || 0) > 0;
+  if (!rich) {
+    return [{
+      kicker: String(year?.year || "год"),
+      title: "Пока тихо",
+      text: "За этот год запусков ещё нет.",
+    }];
+  }
+  return recapPeriodSlides(year, String(year.year || "год")).concat(recapTail(year));
+}
+
+function recapDay(date) {
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+// Local and ?recap=test keep both rings visible. On the live server the
+// calendar windows below decide when they appear.
+function recapTestMode() {
+  try {
+    if (new URLSearchParams(location.search).get("recap") === "test") return true;
+  } catch (_) {}
+  const host = location.hostname;
+  return host === "127.0.0.1" || host === "localhost";
+}
+
+function recapMonthSeason(now) {
+  const prev = new Date(now.getFullYear(), now.getMonth() - 1, 15);
+  return {
+    kind: "month",
+    at: recapDay(prev),
+    key: `${prev.getFullYear()}-${prev.getMonth() + 1}`,
+  };
+}
+
+function recapYearSeason(now) {
+  const year = now.getMonth() === 0 && now.getDate() <= 10 ? now.getFullYear() - 1 : now.getFullYear();
+  return { kind: "year", at: `${year}-12-15`, key: `year-${year}` };
+}
+
+// Month recap is shown on local days 1–10 and covers the previous month.
+// Year recap is shown from 15 December through 10 January and covers that year.
+function recapSeasons(now) {
+  const day = now.getDate();
+  const seasons = [];
+  if (day >= 1 && day <= 10) seasons.push(recapMonthSeason(now));
+  if ((now.getMonth() === 11 && day >= 15) || (now.getMonth() === 0 && day <= 10)) {
+    seasons.push(recapYearSeason(now));
+  }
+  if (!recapTestMode()) return seasons;
+  if (!seasons.some((season) => season.kind === "month")) seasons.unshift(recapMonthSeason(now));
+  if (!seasons.some((season) => season.kind === "year")) seasons.push(recapYearSeason(now));
+  return seasons;
+}
+
+function recapImage(src, className) {
+  const img = document.createElement("img");
+  img.alt = "";
+  img.draggable = false;
+  img.decoding = "async";
+  if (className) img.className = className;
+  img.addEventListener("error", () => img.remove());
+  img.src = src;
+  return img;
+}
+
+function renderRecapArt(slide) {
+  const art = $("recap-art");
+  const card = art?.closest(".recap-story-card");
+  if (!art) return;
+  const ids = slide.sharp ? [slide.sharp] : (slide.wash || []).filter(Boolean);
+  const width = slide.sharp ? 640 : 256;
+  let urls = ids.map((id) => recapArt(id, width)).filter(Boolean);
+  if (!slide.sharp && urls.length === 3) urls = urls.concat(urls[0]);
+  art.replaceChildren();
+  art.className = "recap-art";
+  if (!urls.length) {
+    card?.classList.remove("has-art");
+    return;
+  }
+  if (slide.sharp) art.classList.add("sharp");
+  else if (urls.length > 1) art.classList.add("mosaic");
+  else art.classList.add("wash");
+  urls.forEach((src) => art.append(recapImage(src)));
+  card?.classList.add("has-art");
+}
+
+function renderRecapSlide() {
+  const slide = recapSlides[recapIndex];
+  const root = $("recap-slide");
+  const bars = $("recap-bars");
+  if (!slide || !root || !bars) return;
+  renderRecapArt(slide);
+  root.closest(".recap-story-card")?.classList.toggle("show-list", Boolean(slide.scrollRanks));
+  bars.replaceChildren();
+  recapSlides.forEach((_, index) => {
+    const bar = document.createElement("span");
+    bar.className = "recap-bar" + (index < recapIndex ? " done" : index === recapIndex ? " now" : "");
+    const fill = document.createElement("i");
+    if (index === recapIndex) {
+      fill.addEventListener("animationend", () => {
+        if (fill.isConnected && !$("recap-story")?.classList.contains("paused")) recapNext();
+      });
+    }
+    bar.append(fill);
+    bars.append(bar);
+  });
+  root.replaceChildren();
+  if (slide.artist) {
+    const photo = artistPhoto(slide.artist);
+    const src = photo ? thumbURL(photo, 640) : recapArt(slide.artistTrack);
+    if (src) root.append(recapImage(src, photo ? "recap-portrait round" : "recap-portrait"));
+  }
+  if (slide.grid?.length) {
+    const grid = document.createElement("div");
+    grid.className = "recap-grid";
+    slide.grid.forEach((item) => grid.append(recapImage(recapArt(item.id, 256))));
+    root.append(grid);
+  }
+  if (slide.ranks?.length) {
+    const list = document.createElement("ol");
+    list.className = "recap-ranks" + (slide.scrollRanks ? " full" : "");
+    slide.ranks.forEach((row) => {
+      const item = document.createElement("li");
+      const art = document.createElement("span");
+      art.className = "recap-rank-art";
+      if (row.id) art.append(recapImage(recapArt(row.id, 96)));
+      const name = document.createElement("span");
+      name.textContent = row.label || "";
+      const meta = document.createElement("small");
+      meta.textContent = row.detail || "";
+      item.append(art, name, meta);
+      list.append(item);
+    });
+    root.append(list);
+  }
+  if (slide.shift) {
+    const row = document.createElement("div");
+    row.className = "recap-shift";
+    [slide.shift.from, slide.shift.to].forEach((pole, index) => {
+      const figure = document.createElement("figure");
+      if (pole?.track_id) figure.append(recapImage(recapArt(pole.track_id, 256)));
+      const caption = document.createElement("figcaption");
+      const when = document.createElement("small");
+      when.textContent = recapTasteWhen(pole, true) || (index ? "потом" : "сначала");
+      const name = document.createElement("span");
+      name.textContent = pole?.artist || pole?.genre || "";
+      caption.append(when, name);
+      figure.append(caption);
+      row.append(figure);
+    });
+    root.append(row);
+  }
+  if (slide.fan?.length) {
+    const fan = document.createElement("div");
+    fan.className = "recap-fan";
+    slide.fan.forEach((item) => {
+      const figure = document.createElement("figure");
+      figure.append(recapImage(recapArt(item.id, 256)));
+      const caption = document.createElement("figcaption");
+      caption.textContent = item.title || "";
+      figure.append(caption);
+      fan.append(figure);
+    });
+    root.append(fan);
+  }
+  const kicker = document.createElement("p");
+  kicker.className = "recap-kicker";
+  kicker.id = "recap-kicker";
+  kicker.textContent = slide.kicker;
+  const title = document.createElement("h2");
+  title.textContent = slide.title || "";
+  const text = document.createElement("p");
+  text.textContent = slide.text || "";
+  root.append(kicker, title, text);
+  if (slide.sub) {
+    const sub = document.createElement("p");
+    sub.className = "recap-muted";
+    sub.textContent = slide.sub;
+    root.append(sub);
+  }
+  if (slide.meters) {
+    const list = document.createElement("div");
+    list.className = "recap-list";
+    slide.meters.forEach((meter) => {
+      const row = document.createElement("div");
+      row.className = "recap-meter";
+      const label = document.createElement("span");
+      label.textContent = meter.label;
+      const track = document.createElement("span");
+      const fill = document.createElement("i");
+      fill.style.width = `${meter.width}%`;
+      track.append(fill);
+      row.append(label, track);
+      list.append(row);
+    });
+    root.append(list);
+  }
+  renderRecapActions(slide);
+}
+
+function playRecapTrailer(tracks) {
+  const list = (tracks || []).map((row) => normalizeQueueTrack({
+    id: row.track_id,
+    title: row.title,
+    artist: row.artist,
+  })).filter(Boolean);
+  if (!list.length) return;
+  closeRecap();
+  fixedMode = true;
+  renderPlaylist(list, 0);
+  const queue = $("queue");
+  const listEl = $("playlist");
+  if (queue) queue.hidden = true;
+  if (listEl) listEl.hidden = false;
+  const label = $("mode-label");
+  if (label) label.textContent = "Играет подборка";
+  syncListChrome();
+  playLocalTrack(list[0]);
+  setView("player");
+}
+
+async function saveRecapPlaylist(name, tracks) {
+  const ids = (tracks || []).map((row) => row.track_id).filter(Boolean);
+  if (!ids.length) return;
+  const created = await api("/api/playlists", {
+    method: "POST",
+    body: JSON.stringify({ name, type: "manual" }),
+  });
+  await api(`/api/playlists/${created.id}/tracks`, {
+    method: "POST",
+    body: JSON.stringify({ track_ids: ids, source: "manual" }),
+  });
+  toast(`Плейлист «${name}» сохранён`);
+}
+
+function renderRecapActions(slide) {
+  const box = $("recap-actions");
+  const card = box?.closest(".recap-story-card");
+  if (!box) return;
+  box.replaceChildren();
+  card?.classList.remove("has-actions");
+  if (!slide?.trailer?.length) return;
+  card?.classList.add("has-actions");
+  const play = document.createElement("button");
+  play.type = "button";
+  play.className = "recap-action";
+  play.textContent = "Трейлер";
+  play.addEventListener("click", (event) => {
+    event.stopPropagation();
+    playRecapTrailer(slide.trailer);
+  });
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "recap-action quiet";
+  save.textContent = "Сохранить";
+  save.addEventListener("click", (event) => {
+    event.stopPropagation();
+    save.disabled = true;
+    saveRecapPlaylist(slide.title || "Мой год", slide.playlist)
+      .catch((err) => toast(err.message || "Не вышло"))
+      .finally(() => { save.disabled = false; });
+  });
+  box.append(play, save);
+}
+
+function recapNext() {
+  if (recapIndex >= recapSlides.length - 1) {
+    closeRecap();
+    return;
+  }
+  recapIndex += 1;
+  recapSlideUrls(recapSlides[recapIndex + 1]).forEach(warmRecapUrl);
+  renderRecapSlide();
+}
+
+function recapPrev() {
+  recapIndex = Math.max(0, recapIndex - 1);
+  renderRecapSlide();
+}
+
+async function openRecapFrom(button) {
+  const kind = button?.dataset.kind || "month";
+  recapSlides = recapPack[kind] || [];
+  const layer = $("recap-story");
+  if (!layer || !recapSlides.length) return;
+  recapIndex = 0;
+  recapSlideUrls(recapSlides[1]).forEach(warmRecapUrl);
+  await warmRecapSlides(recapSlides.slice(0, 3));
+  layer.hidden = false;
+  layer.classList.remove("paused");
+  button?.classList.add("seen");
+  const key = button?.dataset.key || "";
+  if (key) sessionStorage.setItem(`musik-recap-seen-${kind}`, key);
+  renderRecapSlide();
+}
+
+function closeRecap() {
+  clearTimeout(recapHold?.timer);
+  recapHold = null;
+  const layer = $("recap-story");
+  if (!layer) return;
+  layer.classList.remove("paused", "holding");
+  layer.hidden = true;
+  renderRecapActions(null);
+}
+
+function clearRecapHold(advance) {
+  if (!recapHold) return;
+  const held = performance.now() - recapHold.at;
+  const dir = recapHold.dir;
+  clearTimeout(recapHold.timer);
+  recapHold = null;
+  $("recap-story")?.classList.remove("paused", "holding");
+  if (advance && held < RECAP_HOLD_MS) {
+    if (dir > 0) recapNext();
+    else recapPrev();
+  }
+}
+
+function wireRecapHold(button, dir) {
+  if (!button) return;
+  button.addEventListener("pointerdown", (event) => {
+    if (event.button) return;
+    clearRecapHold(false);
+    const layer = $("recap-story");
+    layer?.classList.add("paused");
+    recapHold = {
+      dir,
+      at: performance.now(),
+      timer: setTimeout(() => layer?.classList.add("holding"), 160),
+    };
+    button.setPointerCapture?.(event.pointerId);
+  });
+  button.addEventListener("pointerup", () => clearRecapHold(true));
+  button.addEventListener("pointercancel", () => clearRecapHold(false));
+  button.addEventListener("contextmenu", (event) => event.preventDefault());
+}
+
+function wireRecap() {
+  $("btn-recap")?.addEventListener("click", (event) => openRecapFrom(event.currentTarget));
+  $("btn-recap-year")?.addEventListener("click", (event) => openRecapFrom(event.currentTarget));
+  $("recap-close")?.addEventListener("click", closeRecap);
+  wireRecapHold($("recap-next"), 1);
+  wireRecapHold($("recap-prev"), -1);
+  document.addEventListener("keydown", (event) => {
+    if ($("recap-story")?.hidden) return;
+    if (event.key === "Escape") closeRecap();
+    if (event.key === "ArrowRight") recapNext();
+    if (event.key === "ArrowLeft") recapPrev();
+  });
+}
+
+let recapPack = { month: [], year: [] };
+
+async function loadRecapRing(now = new Date()) {
+  const monthBtn = $("btn-recap");
+  const yearBtn = $("btn-recap-year");
+  if (!monthBtn && !yearBtn) return;
+  if (monthBtn) monthBtn.hidden = true;
+  if (yearBtn) yearBtn.hidden = true;
+  recapPack = { month: [], year: [] };
+  const seasons = recapSeasons(now);
+  if (!seasons.length) return;
+  const memories = {};
+  for (const at of new Set(seasons.map((season) => season.at))) {
+    memories[at] = await api(`/api/metrics/listening?at=${at}`);
+  }
+  seasons.forEach((season) => {
+    const memory = memories[season.at] || {};
+    const button = season.kind === "year" ? yearBtn : monthBtn;
+    const label = $(season.kind === "year" ? "recap-ring-year" : "recap-ring-mon");
+    if (!button || !label) return;
+    const period = season.kind === "year" ? memory.year || {} : memory.month || {};
+    label.textContent = season.kind === "year"
+      ? String(period.year || season.key.slice(5))
+      : (RECAP_SHORT[period.month] || "мес");
+    button.dataset.kind = season.kind;
+    button.dataset.key = season.key;
+    button.classList.toggle("seen", sessionStorage.getItem(`musik-recap-seen-${season.kind}`) === season.key);
+    button.setAttribute("aria-label", season.kind === "year"
+      ? `Итоги ${period.year || ""}`.trim()
+      : `Итоги ${RECAP_MONTHS[period.month] || "месяца"}`);
+    recapPack[season.kind] = season.kind === "year" ? yearRecapSlides(period) : monthRecapSlides(period);
+    paintRecapRing(button, recapPack[season.kind]);
+    warmRecapSlides(recapPack[season.kind]);
+    button.hidden = false;
+  });
+}
+
 async function bootApp() {
   if (!multiUser || account?.user?.roles?.includes("admin")) {
     startBackgroundJobsMonitor();
@@ -7326,7 +9571,10 @@ async function bootApp() {
     .then((p) => renderMaturity(p.maturity))
     .catch(console.error);
   loadMixes().catch(console.error);
-  loadArtistPhotos().finally(() => loadHomeCatalog().catch(console.error));
+  loadArtistPhotos().finally(() => {
+    loadRecapRing().catch(console.error);
+    loadHomeCatalog().catch(console.error);
+  });
   restorePlayback().catch(console.error);
   refreshYandexStatus();
 }
@@ -7334,6 +9582,8 @@ async function bootApp() {
 wireAudio();
 wireSync();
 wire();
+wireRecap();
+wireYandex();
 
 $("login-form").onsubmit = (e) => {
   e.preventDefault();

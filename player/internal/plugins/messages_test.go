@@ -133,6 +133,21 @@ func TestProgressViewKeepsEachTrackAndRedactsTheURL(t *testing.T) {
 	}
 }
 
+func TestYandexImportPath(t *testing.T) {
+	const path = "imports/yandex/LOUNA/Мы - это LOUNA (2013)/01. Мы - это LOUNA.flac"
+	raw := `{"type":"result","protocol":"1","id":"10","result":{"paths":["` + path + `"]}}`
+	result, err := ParseResult(mustObject(t, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Paths) != 1 || result.Paths[0] != path {
+		t.Fatalf("paths = %#v", result.Paths)
+	}
+	if !validRelativePath(path) {
+		t.Fatal("path rejected")
+	}
+}
+
 func TestProgressAndResultValidation(t *testing.T) {
 	if _, err := ParseProgress(mustObject(t, `{"type":"progress","protocol":"1","id":"job-1","progress":{}}`)); err == nil {
 		t.Fatal("empty progress accepted")
@@ -163,5 +178,36 @@ func TestRedact(t *testing.T) {
 	}
 	if got := Redact("plain", ""); got != "plain" {
 		t.Fatalf("empty secret = %q", got)
+	}
+}
+
+func TestParseResultCatalog(t *testing.T) {
+	result, err := ParseResult(mustObject(t, `{
+		"type":"result","protocol":"1","id":"job-1",
+		"result":{
+			"paths":["imports/example/01.mp3"],
+			"tracks":[{
+				"path":"imports/example/01.mp3",
+				"title":"Song",
+				"artist":"Artist",
+				"album":"Album",
+				"album_artist":"Artist",
+				"track_number":1,
+				"year":2020,
+				"genres":["pop"],
+				"lyrics":"line one\nline two",
+				"cover":"imports/example/cover.jpg"
+			}],
+			"albums":[{"title":"Album","artist":"Artist","year":2020,"cover":"imports/example/cover.jpg"}]
+		}
+	}`))
+	if err != nil || len(result.Tracks) != 1 || result.Tracks[0].Lyrics != "line one\nline two" || result.Albums[0].Cover != "imports/example/cover.jpg" {
+		t.Fatalf("catalog = %#v, %v", result, err)
+	}
+	if _, err := ParseResult(mustObject(t, `{
+		"type":"result","protocol":"1","id":"job-1",
+		"result":{"paths":["imports/example/01.mp3"],"tracks":[{"path":"imports/other/01.mp3","title":"Song"}]}
+	}`)); err == nil {
+		t.Fatal("track outside paths was accepted")
 	}
 }

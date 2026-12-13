@@ -166,15 +166,17 @@ Redirect URI клиента: `<MUSIK_PUBLIC_BASE_URL>/api/auth/oidc/default/call
 | --- | --- | --- |
 | `MUSIK_PLUGIN_DIRS` | `$XDG_DATA_HOME/musik/plugins` или `~/.local/share/musik/plugins` | Каталоги manifest. Непустое значение заменяет умолчание. Несколько путей разделяет системный разделитель (`:` на Linux). В Compose это **один** каталог на хосте: он монтируется на запись как `/plugins`, а процесс внутри контейнера видит `MUSIK_PLUGIN_DIRS=/plugins`. |
 | `MUSIK_PLUGIN_TIMEOUT` | 900 | Секунды на одну задачу импорта. |
-| `MUSIK_PLUGIN_SEARCH_TIMEOUT` | 30 | Секунды на `library.search`. Короче, чем импорт. |
+| `MUSIK_PLUGIN_SEARCH_TIMEOUT` | 30 | Секунды на `library.search` и `account.auth`. Короче, чем импорт. |
 | `MUSIK_PLUGIN_CONCURRENCY` | 2 | Сколько процессов плагинов может работать одновременно. |
 | `MUSIK_YANDEX_QUALITY` | `lossless` | Качество для protocol v1 плагина Яндекс Музыки: `lossless`, `hq` или `nq`. |
 | `MUSIK_YANDEX_API_URL` | `https://api.music.yandex.net` | API URL или совместимый прокси для плагина Яндекс Музыки. |
 | `MUSIK_YANDEX_TOKEN_FILE` | `token` рядом с executable | Другой путь к OAuth token файлу. Секрет остаётся в каталоге плагина. |
 
-Cookies и другие секреты плагина задаются его собственной конфигурацией, не
-в `.env` плеера и не в теле задания. Каталог плагина в Docker смонтирован на
-запись, чтобы executable мог хранить свои файлы рядом с собой.
+Свои переменные плагин читает из окружения процесса. Плеер прокидывает его
+дальше и вырезает только собственные секреты (`MUSIK_PASSWORD`,
+`MUSIK_API_TOKEN`, `MUSIK_SESSION_SECRET`, `MUSIK_OIDC_CLIENT_SECRET`,
+`MUSIK_DATABASE_URL`). Каталог плагина в Docker смонтирован на запись, чтобы
+executable хранил сессию рядом с собой. Плеер token-файлы не пишет.
 
 ## Пример: один владелец, SQLite
 

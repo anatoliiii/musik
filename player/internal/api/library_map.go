@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"github.com/torwin-job/musik/player/internal/privacy"
 	"net/http"
 )
 
@@ -49,6 +50,9 @@ func (s *Server) handleLibraryMap(w http.ResponseWriter, _ *http.Request) {
 	}
 	visible := make(map[int64]bool, len(catalog))
 	for _, t := range catalog {
+		if !privacy.VisibleTo(t.Path, s.Store.ProfileID) {
+			continue
+		}
 		visible[t.ID] = true
 	}
 	points := make([][]float64, 0, len(doc.Points))
@@ -97,7 +101,7 @@ func (s *Server) handleLibraryMap(w http.ResponseWriter, _ *http.Request) {
 		"ready":       raw != "",
 		"method":      doc.Method,
 		"updated_at":  doc.UpdatedAt,
-		"total":       len(catalog),
+		"total":       len(visible),
 		"genres":      genres,
 		"points":      points,
 		"labels":      labels,

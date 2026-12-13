@@ -419,14 +419,15 @@ def lyrics_cmd(
     track: Optional[str] = typer.Option(
         None, "--track", "-t", help="Один трек: id или поисковая строка"
     ),
-    delay: float = typer.Option(0.35, "--delay", help="Пауза между запросами к LRCLIB (сек)"),
+    delay: float = typer.Option(
+        0.7, "--delay", help="Пауза между запросами к LRCLIB (сек). Несколько треков идут сразу"
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Скачать тексты с LRCLIB и сохранить в таблицу lyrics."""
+    """Скачать тексты: LRCLIB, если там пусто — lyrics.ovh."""
     _setup_logging(verbose)
     ensure_db()
     from musik.lyrics import fetch_library_lyrics, get_lyrics
-    from musik.lyrics.lrclib import fetch_lyrics
     from musik.lyrics.store import upsert_lyrics
 
     if track:
@@ -435,14 +436,16 @@ def lyrics_cmd(
         if not meta:
             console.print(f"[red]Нет трека {tid}[/red]")
             raise typer.Exit(1)
-        hit = fetch_lyrics(
+        from musik.lyrics.pipeline import resolve_lyrics
+
+        hit = resolve_lyrics(
             artist=meta.get("artist") or "",
             title=meta.get("title") or "",
             album=meta.get("album") or "",
             duration_sec=meta.get("duration"),
         )
         if hit is None:
-            upsert_lyrics(tid, status="missing", source="lrclib", error="not found")
+            upsert_lyrics(tid, status="missing", source="lrclib,lyrics.ovh", error="not found")
             console.print("[yellow]Текст не найден[/yellow]")
             raise typer.Exit(2)
         upsert_lyrics(
@@ -567,6 +570,43 @@ def artist_photos_cmd(
     if result.rate_limited:
         console.print("[red]Deezer ограничил запросы — прогон остановлен, запусти позже.[/red]")
         raise typer.Exit(3)
+
+
+@app.command("deezer")
+def deezer_cmd(
+    limit: Optional[int] = typer.Option(None, "--limit", help="Сколько треков обработать"),
+    force: bool = typer.Option(False, "--force", help="Искать заново, даже если обложка или текст уже есть"),
+    delay: float = typer.Option(0.4, "--delay", help="Пауза между запросами к Deezer и LRCLIB (сек)"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Обложки с Deezer и тексты с LRCLIB для уже отсканированных треков. Аудио не скачивается."""
+    _setup_logging(verbose)
+    ensure_db()
+    from musik.enrich import enrich_library
+
+    result = enrich_library(limit=limit, force=force, delay_sec=delay)
+    covers = result["covers"]
+    lyrics = result["lyrics"]
+    table = Table(title="Deezer covers + LRCLIB lyrics")
+    table.add_column("metric")
+    table.add_column("value", justify="right")
+    for key, value in [
+        ("covers from folders", covers["local"]),
+        ("covers queued", covers["queued"]),
+        ("covers found", covers["found"]),
+        ("covers missing", covers["missing"]),
+        ("covers failed", covers["failed"]),
+        ("lyrics queued", lyrics["queued"]),
+        ("lyrics found", lyrics["found"]),
+        ("lyrics missing", lyrics["missing"]),
+        ("lyrics failed", lyrics["failed"]),
+    ]:
+        table.add_row(key, str(value))
+    console.print(table)
+    if covers["rate_limited"]:
+        console.print("[red]Deezer ограничил запросы — обложки остановлены, запусти позже.[/red]")
+        raise typer.Exit(3)
+
 
 def _print_playlist(pl: dict) -> None:
     console.print(f"[bold]#{pl['id']}[/bold] [{pl['kind']}] {pl['name']}  ({pl['created_at']})")

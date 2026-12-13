@@ -77,6 +77,33 @@ raise SystemExit(0)
 	}
 }
 
+func TestImportURLKeepsResultWhileProgressRuns(t *testing.T) {
+	dir := t.TempDir()
+	library := t.TempDir()
+	script := writeScript(t, dir, "plugin", runPlugin("example", `
+lib = pathlib.Path(req["input"]["library"])
+dest = req["input"]["dest_dir"]
+final = lib.joinpath(*dest.split("/"), "track.flac")
+final.parent.mkdir(parents=True, exist_ok=True)
+final.write_bytes(b"audio")
+emit({"type": "progress", "protocol": "1", "id": req["id"], "progress": {"pct": 100, "phase": "write", "message": "done"}})
+emit({"type": "result", "protocol": "1", "id": req["id"], "result": {"paths": [dest + "/track.flac"]}})
+raise SystemExit(0)
+`))
+	result, err := NewRunner(testLimits()).ImportURL(context.Background(), examplePlugin(script), ImportJob{
+		ID: "job-1", URL: "https://example.invalid/track", Library: library,
+		OnProgress: func(Progress) {
+			time.Sleep(200 * time.Millisecond)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Paths) != 1 || result.Paths[0] != "imports/example/track.flac" {
+		t.Fatalf("paths = %#v", result.Paths)
+	}
+}
+
 func TestImportURLPluginErrorIsRedacted(t *testing.T) {
 	dir := t.TempDir()
 	library := t.TempDir()
@@ -110,7 +137,7 @@ func TestImportURLProtocolFailures(t *testing.T) {
 	}{
 		{name: "no result", body: "raise SystemExit(0)\n", message: "plugin exited without a result"},
 		{name: "exit 2", body: "sys.stderr.write('unusable')\nraise SystemExit(2)\n", message: "plugin configuration is unusable"},
-		{name: "bad json", body: "sys.stdout.write('not-json\\n')\nraise SystemExit(0)\n", message: "plugin protocol is invalid"},
+		{name: "bad json", body: "sys.stdout.write('not-json\\n')\nraise SystemExit(0)\n", message: "plugin wrote invalid json"},
 		{name: "wrong id", body: `
 lib = pathlib.Path(req["input"]["library"])
 dest = req["input"]["dest_dir"]
@@ -119,7 +146,7 @@ final.parent.mkdir(parents=True, exist_ok=True)
 final.write_bytes(b"audio")
 emit({"type": "result", "protocol": "1", "id": "other", "result": {"paths": [dest + "/track.flac"]}})
 raise SystemExit(0)
-`, message: "plugin protocol is invalid"},
+`, message: "plugin result id does not match"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -320,7 +347,7 @@ raise SystemExit(0)
 	_, err := NewRunner(limits).ImportURL(context.Background(), examplePlugin(script), ImportJob{
 		ID: "job-1", URL: "https://example.invalid/track", Library: t.TempDir(),
 	})
-	if err == nil || err.Error() != "plugin protocol is invalid" {
+	if err == nil || err.Error() != "plugin output ended early" {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -393,6 +420,60 @@ raise SystemExit(1)
 	}, SearchJob{ID: "job-1", Query: query, Limit: 8})
 	var failure *Failure
 	if !errors.As(err, &failure) || strings.Contains(failure.Error(), query) || strings.Contains(failure.Stderr, query) {
+		t.Fatalf("failure = %#v", err)
+	}
+}
+
+func TestAuthKeepsTheSecretOutOfArgv(t *testing.T) {
+	secret := "musik-plugin-auth-secret"
+	dir := t.TempDir()
+	script := writeScript(t, dir, "plugin", `
+import json, os, sys, pathlib
+ROOT = pathlib.Path(__file__).resolve().parent
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+(ROOT / "argv.json").write_text(json.dumps(sys.argv))
+(ROOT / "env").write_text("\n".join("%s=%s" % item for item in os.environ.items()))
+args = sys.argv[1:]
+if args == ["describe"]:
+    emit({"type": "describe", "protocol": "1", "id": "example", "capabilities": ["library.import_url", "account.auth"]})
+    raise SystemExit(0)
+if args != ["run"]:
+    raise SystemExit(2)
+req = json.loads(sys.stdin.readline())
+op = req["input"]["op"]
+if op == "status":
+    emit({"type": "result", "protocol": "1", "id": req["id"], "result": {"op": "status", "connected": False, "methods": ["secret"]}})
+elif op == "submit":
+    emit({"type": "result", "protocol": "1", "id": req["id"], "result": {"op": "submit", "ok": True}})
+else:
+    raise SystemExit(2)
+`)
+	plugin := Plugin{ID: "example", Executable: script, Capabilities: []string{CapabilityImportURL, CapabilityAuth}}
+	view, err := NewRunner(testLimits()).Auth(context.Background(), plugin, AuthJob{ID: "job-1", Op: AuthOpSubmit, Secret: secret})
+	if err != nil || !view.OK || view.Op != AuthOpSubmit {
+		t.Fatalf("view = %#v err = %v", view, err)
+	}
+	var argv []string
+	if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(dir, "argv.json"))), &argv); err != nil {
+		t.Fatal(err)
+	}
+	if len(argv) != 2 || argv[1] != "run" || strings.Contains(strings.Join(argv, "\n"), secret) || strings.Contains(mustRead(t, filepath.Join(dir, "env")), secret) {
+		t.Fatal("secret leaked into argv or the environment")
+	}
+
+	leaky := writeScript(t, dir, "leaky", `
+import json, sys
+req = json.loads(sys.stdin.readline())
+sys.stderr.write(req["input"].get("secret", "") + "\n")
+raise SystemExit(1)
+`)
+	_, err = NewRunner(testLimits()).Auth(context.Background(), Plugin{
+		ID: "example", Executable: leaky, Capabilities: []string{CapabilityAuth},
+	}, AuthJob{ID: "job-1", Op: AuthOpSubmit, Secret: secret})
+	var failure *Failure
+	if !errors.As(err, &failure) || strings.Contains(failure.Error(), secret) || strings.Contains(failure.Stderr, secret) {
 		t.Fatalf("failure = %#v", err)
 	}
 }

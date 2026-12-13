@@ -38,7 +38,7 @@
   <title>musik</title>
   <link rel="stylesheet" href="/fonts.css" />
   <link rel="stylesheet" href="/themes/base.css" />
-  <link rel="stylesheet" href="/style.css?v=listen1" />
+  <link rel="stylesheet" href="/style.css?v=home-20261213" />
   <script>
     (function () {
       try {
@@ -68,7 +68,21 @@
   <div class="shell" id="app-shell">
     <header class="top">
       <div class="brand-block">
-        <div class="brand">musik</div>
+        <div class="brand">
+          <button type="button" class="recap-ring" id="btn-recap" hidden aria-label="Итоги месяца">
+            <span class="recap-ring-core">
+              <img class="recap-ring-art" alt="">
+              <span class="recap-ring-label" id="recap-ring-mon">—</span>
+            </span>
+          </button>
+          <button type="button" class="recap-ring" id="btn-recap-year" hidden aria-label="Итоги года">
+            <span class="recap-ring-core">
+              <img class="recap-ring-art" alt="">
+              <span class="recap-ring-label" id="recap-ring-year">год</span>
+            </span>
+          </button>
+          musik
+        </div>
         <p class="tagline" id="maturity">твой локальный микс</p>
       </div>
       <nav class="tabs" aria-label="Разделы">
@@ -297,6 +311,9 @@
             </div>
             <div class="fav-extra">
               <button type="button" class="chip queue-open" id="btn-queue-open" hidden>Дальше в радио</button>
+              <button type="button" class="chip" id="btn-track-loop" hidden aria-pressed="false">повтор трека</button>
+              <button type="button" class="chip" id="btn-list-loop" hidden aria-pressed="false">повтор списка</button>
+              <button type="button" class="chip" id="btn-list-restart" hidden>с начала</button>
               <button type="button" class="chip" id="btn-radio-closer" hidden>ближе</button>
               <button type="button" class="chip" id="btn-radio-wider" hidden>шире</button>
               <button type="button" class="chip" id="btn-fav-artist">любимый артист</button>
@@ -338,6 +355,7 @@
         <div class="lib-tools">
           <input id="lib-filter" type="search" placeholder="Поиск…" autocomplete="off" />
           <select id="lib-sort" aria-label="Сортировка"></select>
+          <button type="button" class="btn" id="btn-deezer" title="Deezer — обложки, LRCLIB — тексты. Файлы треков не скачиваются.">Обложки и тексты</button>
         </div>
         <div id="lib-artist-head" class="lib-artist-head" hidden>
           <button type="button" class="text-link" id="lib-artist-back">все артисты</button>
@@ -357,37 +375,107 @@
         <ul id="lib-list" class="track-list"></ul>
         <div id="lib-grid" class="lib-grid" hidden></div>
         <div id="lib-map" class="lib-map" hidden>
-          <div class="map-toolbar">
-            <select id="map-genre" class="map-genre" aria-label="Жанр"><option value="">Все жанры</option></select>
-            <button type="button" class="map-btn" id="map-lasso" aria-pressed="false">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 4c4.6 0 8 2.3 8 5.3s-3.4 5.2-8 5.2c-1.2 0-2.3-.2-3.3-.5M7 13.4C5 12.5 4 11 4 9.3 4 6.3 7.4 4 12 4M7.6 13.6c-1.5.6-2.4 1.7-2.4 2.8 0 1.4 1.4 2.4 3.2 2.4.9 0 1.5.5 1.5 1.2"/></svg>
-              <span>Выделить область</span>
-            </button>
-            <div class="map-zoom">
-              <button type="button" class="map-icon" id="map-zoom-out" aria-label="Отдалить">−</button>
-              <button type="button" class="map-icon" id="map-zoom-in" aria-label="Приблизить">+</button>
-              <button type="button" class="map-icon" id="map-fit" aria-label="Показать всю карту" title="Показать всю карту">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="6.5"/><path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4"/></g><circle cx="12" cy="12" r="1.6" fill="currentColor"/></svg>
-              </button>
-              <button type="button" class="map-icon" id="map-full" aria-label="На весь экран" aria-pressed="false" title="На весь экран">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path class="map-full-on" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/><path class="map-full-off" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M9 4v4a1 1 0 0 1-1 1H4M20 9h-4a1 1 0 0 1-1-1V4M15 20v-4a1 1 0 0 1 1-1h4M4 15h4a1 1 0 0 1 1 1v4"/></svg>
-              </button>
-            </div>
-          </div>
-          <div class="map-layers" id="map-layers" role="group" aria-label="Слои карты"></div>
           <div class="map-stage" id="map-stage">
-            <canvas id="map-canvas" aria-label="Карта библиотеки: похожие по звучанию треки рядом"></canvas>
+            <canvas id="map-bg" aria-hidden="true"></canvas>
+            <canvas id="map-canvas" aria-label="Граф библиотеки: похожие по звучанию треки связаны"></canvas>
             <div class="map-labels" id="map-labels"></div>
             <canvas class="map-overlay" id="map-overlay" aria-hidden="true"></canvas>
             <div class="map-card" id="map-card" hidden></div>
             <p class="map-empty sub" id="map-empty" hidden></p>
+            <div class="map-selection" id="map-selection" hidden>
+              <span id="map-sel-count"></span>
+              <button type="button" class="btn primary" id="map-sel-radio">Радио в зоне</button>
+              <button type="button" class="btn" id="map-sel-play">Играть</button>
+              <button type="button" class="btn" id="map-sel-shuffle">Перемешать</button>
+              <button type="button" class="btn" id="map-sel-taste">В вкус</button>
+              <button type="button" class="map-icon" id="map-sel-clear" aria-label="Сбросить выделение">×</button>
+            </div>
           </div>
-          <div class="map-selection" id="map-selection" hidden>
-            <span id="map-sel-count"></span>
-            <button type="button" class="btn primary" id="map-sel-play">Играть</button>
-            <button type="button" class="btn" id="map-sel-shuffle">Перемешать</button>
-            <button type="button" class="map-icon" id="map-sel-clear" aria-label="Сбросить выделение">×</button>
-          </div>
+          <aside class="map-panel" id="map-panel" aria-label="Настройки графа">
+            <div class="map-panel-head">
+              <strong>Граф</strong>
+              <span class="map-panel-meta" id="map-panel-meta"></span>
+            </div>
+
+            <section class="map-section">
+              <h3 class="map-section-title">Вид</h3>
+              <label class="map-field">
+                <span>Жанр</span>
+                <select id="map-genre" class="map-genre" aria-label="Жанр"><option value="">Все</option></select>
+              </label>
+              <label class="map-field">
+                <span>Режим</span>
+                <select id="map-mode" aria-label="Режим графа">
+                  <option value="global">Весь граф</option>
+                  <option value="local">Только вокруг текущего трека</option>
+                </select>
+              </label>
+              <label class="map-field">
+                <span>Цвет точек</span>
+                <select id="map-color-by" aria-label="Цвет узлов">
+                  <option value="mood">По настроению</option>
+                  <option value="genre">По жанру</option>
+                  <option value="flat">Один цвет</option>
+                </select>
+              </label>
+              <label class="map-field">
+                <span>Размер точек</span>
+                <select id="map-size-by" aria-label="Размер узлов">
+                  <option value="uniform">Одинаковый</option>
+                  <option value="plays">Чаще слушал — крупнее</option>
+                  <option value="favorites">Любимое крупнее</option>
+                </select>
+              </label>
+              <label class="map-field">
+                <span>Подсветка на карте</span>
+                <select id="map-taste" aria-label="Подсветка вкуса на карте">
+                  <option value="all">Все одинаково</option>
+                  <option value="familiar">Ярче то, что уже слушаешь</option>
+                  <option value="fresh">Ярче то, что почти не слушал</option>
+                </select>
+              </label>
+            </section>
+
+            <section class="map-section">
+              <h3 class="map-section-title">Связи похожести</h3>
+              <p class="map-help">Линии между треками, которые <em>звучат</em> похоже. Не ваши переходы — соседство по эмбеддингам.</p>
+              <div class="map-seg" id="map-density-seg" role="group" aria-label="Сколько связей рисовать">
+                <button type="button" class="map-seg-btn" data-density="15">Мало</button>
+                <button type="button" class="map-seg-btn" data-density="55">Обычно</button>
+                <button type="button" class="map-seg-btn" data-density="90">Много</button>
+              </div>
+              <p class="map-help" id="map-density-hint">У каждого трека рисуем средних соседей.</p>
+              <input id="map-density" type="hidden" value="55" />
+            </section>
+
+            <section class="map-section">
+              <h3 class="map-section-title">Вкус радио</h3>
+              <p class="map-help">Это уже не картинка: двигаешь — меняется, сколько нового будет в радио.</p>
+              <label class="map-field map-field-range">
+                <span>Новизна <em id="map-explore-val">—</em></span>
+                <input id="map-explore" type="range" min="5" max="70" step="5" value="25" aria-label="Новизна радио" />
+              </label>
+              <p class="map-help" id="map-explore-hint">Ближе к знакомому</p>
+              <p class="map-help">Настроения — не теги файлов: модель CLAP сравнивает звучание трека с короткими описаниями («танцы», «сон», «фокус»…) и ставит подпись там, где такие треки скучковались.</p>
+              <div class="map-moods" id="map-moods" aria-label="Настроения вкуса"></div>
+              <p class="map-help map-help-tight">Пока слушаешь: <em>сейчас</em> едет по трекам, <em>вкус</em> — центр того, что уже крутил и отметил.</p>
+              <button type="button" class="map-btn map-btn-block" id="map-taste-from-sel" hidden>Выделение → в вкус</button>
+            </section>
+
+            <section class="map-section">
+              <h3 class="map-section-title">Слои</h3>
+              <div class="map-toggles" id="map-layers" role="group" aria-label="Слои графа"></div>
+            </section>
+
+            <div class="map-panel-tools">
+              <p class="map-help">Обведи зоны — радио только оттуда. Следующий контур добавляет, Alt — вычитает.</p>
+              <button type="button" class="map-btn" id="map-lasso" aria-pressed="false">Область</button>
+              <button type="button" class="map-icon" id="map-zoom-out" aria-label="Отдалить">−</button>
+              <button type="button" class="map-icon" id="map-zoom-in" aria-label="Приблизить">+</button>
+              <button type="button" class="map-icon" id="map-fit" aria-label="Вписать граф" title="Вписать граф">⊡</button>
+              <button type="button" class="map-icon" id="map-full" aria-label="На весь экран" aria-pressed="false" title="На весь экран">⛶</button>
+            </div>
+          </aside>
         </div>
       </section>
 
@@ -771,6 +859,19 @@
     </div>
   </div>
   <div id="toast" class="toast" hidden></div>
-  <script src="/app.js?v=map-v3"></script>
+  <div id="recap-story" class="recap-story" hidden>
+    <div class="recap-story-card" role="dialog" aria-modal="true" aria-labelledby="recap-kicker">
+      <div class="recap-art" id="recap-art"></div>
+      <div class="recap-shade"></div>
+      <div class="recap-pause" aria-hidden="true"><span>❚❚</span></div>
+      <div class="recap-bars" id="recap-bars"></div>
+      <button type="button" class="recap-close" id="recap-close">закрыть</button>
+      <button type="button" class="recap-hit recap-hit-prev" id="recap-prev" aria-label="Предыдущий кадр"></button>
+      <button type="button" class="recap-hit recap-hit-next" id="recap-next" aria-label="Следующий кадр"></button>
+      <div class="recap-slide" id="recap-slide"></div>
+      <div class="recap-actions" id="recap-actions"></div>
+    </div>
+  </div>
+  <script src="/app.js?v=home-20261213"></script>
 </body>
 </html>

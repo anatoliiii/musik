@@ -33,12 +33,13 @@ JOB_KINDS = frozenset(
         "full_rescan",
         "mix_pack",
         "train_ranker",
+        "deezer",
     }
 )
 
 # After these jobs the Go player should reload its in-memory matrix / tips.
 _RELOAD_KINDS = frozenset(
-    {"embed", "full_rescan", "clusters", "daily", "album_tips", "mix_pack", "train_ranker"}
+    {"embed", "full_rescan", "clusters", "daily", "album_tips", "mix_pack", "train_ranker", "deezer"}
 )
 
 
@@ -197,6 +198,25 @@ def _run_train_ranker(payload: dict[str, Any]) -> dict[str, Any]:
     return train_ranker(force=bool(payload.get("force", False)))
 
 
+def _run_deezer(payload: dict[str, Any], *, job_id: int | None = None) -> dict[str, Any]:
+    from musik.enrich import enrich_library
+
+    raw_limit = payload.get("limit")
+    limit = int(raw_limit) if raw_limit is not None else None
+    on_progress = None
+    if job_id is not None:
+
+        def on_progress(progress: dict[str, Any]) -> None:
+            update_job_progress(job_id, progress)
+
+    return enrich_library(
+        limit=limit,
+        force=bool(payload.get("force")),
+        delay_sec=float(payload.get("delay_sec", 0.4)),
+        on_progress=on_progress,
+    )
+
+
 def _run_album_tips(payload: dict[str, Any]) -> dict[str, Any]:
     return rebuild_discover_tips(
         new_album_days=int(payload.get("new_album_days", 14)),
@@ -212,6 +232,11 @@ def _run_full_rescan(payload: dict[str, Any], *, job_id: int | None = None) -> d
     out["scan"] = _run_scan(
         payload, job_id=job_id, progress_start=0, progress_span=40
     )
+    catalog = payload.get("import_catalog")
+    if isinstance(catalog, dict) and catalog:
+        from musik.imports.catalog import apply_import_catalog
+
+        out["import_catalog"] = apply_import_catalog(catalog)
     if job_id is not None:
         update_job_progress(job_id, {"phase": "full_rescan", "message": "embed…", "pct": 40})
     out["embed"] = _run_embed(
@@ -257,6 +282,8 @@ def _process_job(job: dict[str, Any]) -> dict[str, Any]:
         return _run_full_rescan(payload, job_id=job_id)
     if kind == "train_ranker":
         return _run_train_ranker(payload)
+    if kind == "deezer":
+        return _run_deezer(payload, job_id=job_id)
     raise ValueError(f"unknown job kind: {kind}")
 
 

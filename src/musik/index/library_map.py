@@ -139,9 +139,14 @@ def _project(X: np.ndarray, *, seed: int) -> tuple[np.ndarray, str]:
         except ImportError:
             log.warning("umap-learn is not installed; library map falls back to PCA")
         else:
+            # Small libraries need fewer neighbours and a bit more spread, or
+            # UMAP collapses everything into one tight smear.
+            n_neighbors = max(4, min(15, int(round(n**0.5)) + 2))
+            n_neighbors = min(n_neighbors, n - 1)
+            min_dist = 0.22 if n < 250 else 0.14 if n < 800 else 0.1
             reducer = umap.UMAP(
-                n_neighbors=min(15, n - 1),
-                min_dist=0.1,
+                n_neighbors=n_neighbors,
+                min_dist=min_dist,
                 metric="cosine",
                 # A fixed seed keeps the layout stable between rebuilds, at
                 # the cost of a single thread (minutes on 50k tracks).
@@ -188,7 +193,8 @@ def _mood_labels(X: np.ndarray, ids: np.ndarray, xy: np.ndarray) -> list[dict]:
     z = (sims - sims.mean(axis=0)) / np.maximum(sims.std(axis=0), 1e-6)
     own = np.argmax(z, axis=1)
     n = X.shape[0]
-    min_size = max(5, int(n * MIN_MOOD_SHARE))
+    # Tiny libraries still want a few mood islands; large ones keep the floor.
+    min_size = max(3 if n < 200 else 5, int(n * MIN_MOOD_SHARE))
     labels = []
     for j, (mood_id, name, color, _prompt) in enumerate(MOODS):
         members = np.flatnonzero(own == j)
@@ -202,6 +208,8 @@ def _mood_labels(X: np.ndarray, ids: np.ndarray, xy: np.ndarray) -> list[dict]:
         seed = int(np.argmax((dist < 0.08).sum(axis=1)))
         near = pts[dist[seed] < 0.12]
         x, y = near.mean(axis=0)
+        # Keep every member for colouring on small maps; cap the play mix.
+        mix_n = members.size if n < 400 else min(members.size, LABEL_MIX_SIZE)
         labels.append(
             {
                 "id": mood_id,
@@ -209,7 +217,7 @@ def _mood_labels(X: np.ndarray, ids: np.ndarray, xy: np.ndarray) -> list[dict]:
                 "color": color,
                 "x": round(float(x), 4),
                 "y": round(float(y), 4),
-                "track_ids": [int(t) for t in ids[members[:LABEL_MIX_SIZE]]],
+                "track_ids": [int(t) for t in ids[members[:mix_n]]],
             }
         )
     return labels
